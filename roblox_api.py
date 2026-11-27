@@ -9,6 +9,7 @@ import hashlib
 import rolimons_api
 from handler.handle_requests import RequestsHandler
 from handler.counter_history import CounterHistory, trade_signature
+from handler.trade_partners import PartnerHistory, trade_view
 from handler.handle_discord import DiscordHandler
 from handler.handle_config import ConfigHandler, on_item_list
 from handler.owner_pages import OwnerPages
@@ -20,6 +21,9 @@ from trade_algorithm import (
     failed_field,
     failed_text,
     gains_table,
+    LOOSE_COUNTER_GAINS,
+    loose_makers,
+    loosened_text,
     reason_text,
     trade_lines,
 )
@@ -51,12 +55,28 @@ from handler.price_algorithm import SalesVolumeAnalyzer
 SECONDS_IN_DAY = 86400
 SELF_INVENTORY_ATTEMPTS = 3
 SEND_TRADE_ATTEMPTS = 3
+# After accepting an inbound: how many times to check that Roblox completed it,
+# and the wait before each check
+ACCEPT_CHECKS = 4
+ACCEPT_CHECK_SECONDS = 3
+# Statuses an accepted trade can still complete from
+ACCEPT_PENDING_STATUSES = {"Open", "Pending", "Processing"}
 # Outbound checker re-scans an item's price history if it's older than this
 OUTBOUND_RESCAN_AGE_SECONDS = 6 * 60 * 60
 SECONDS_PER_DAY = 86400
 # account id -> {trade id: [config fingerprint, sent at]} for trades the bot sent
 SENT_CONFIGS_FILE = "outbound_sent_configs.json"
 _sent_configs_lock = threading.Lock()
+# Trades the [Mass Sender] sent: account id -> {trade id: sent at}. The outbound
+# checker judges them by the mass gains. Forgotten after MASS_TRADE_DAYS.
+MASS_TRADES_FILE = "mass_sent_trades.json"
+MASS_TRADE_DAYS = 14
+_mass_trades_lock = threading.Lock()
+# [Mass Sender] owner scan progress, separate from the normal owner scan
+MASS_OWNERS_FILE = "mass_sender_owners.json"
+# Other players' tradable items are reused by every account for this long, so
+# the trader scan doesn't load the same inventory once per account
+INVENTORY_CACHE_MINUTES = 30
 
 # Roblox trade error codes
 TRADE_CODE_ITEMS_UNAVAILABLE = 12
@@ -119,10 +139,20 @@ class RobloxAPI:
 
     def __init__(self, cookie: dict = None, auth_secret=None, Proxies=False):
         self.all_cached_traders = set()
+        # Players we traded with recently, as of the last get_recent_traders
+        self.recent_traders = set()
+        # This account's trader scan (Doggo.queue_traders): trader -> their
+        # inventory, ready to trade with, and trader -> where they were found
+        self.user_queue = {}
+        self.trader_info = {}
+        self.scan_source = None
         # trade_id -> trade JSON of our open outbounds, so they can be re-priced
         # on every Rolimons update without calling Roblox again
         self.outbound_cache = {}
         self.outbound_lock = threading.Lock()
+        # trade_id -> trade JSON of inbounds still waiting: their items never
+        # change, so each is loaded once instead of on every inbound check
+        self.inbound_details = {}
         # (sent at, our instance ids) for trades sent since the last outbound
         # check; they aren't in outbound_cache yet (see offered_item_counts)
         self.sent_since_check = []
@@ -178,9 +208,25 @@ class RobloxAPI:
             self.counter_checker = TradeMaker(
                 config=self.config, is_outbound_checker=True, gains=inbound_gains
             )
+            # Counters sent with lower profit only have to stay a win
+            self.loose_counter_checker = TradeMaker(
+                config=self.config,
+                is_outbound_checker=True,
+                gains={**(inbound_gains or {}), **LOOSE_COUNTER_GAINS},
+            )
+            # [Mass Sender] trades use its gains, when set
+            mass_gains = self.config.mass_sender.get("Gains")
+            self.mass_maker = TradeMaker(config=self.config, gains=mass_gains)
+            self.mass_checker = TradeMaker(
+                config=self.config, is_outbound_checker=True, gains=mass_gains
+            )
             self.counter_history = CounterHistory(
                 account_id=self.account_id,
                 memory_hours=self.config.inbounds["Counter_Memory_Hours"],
+            )
+            # [Trade Partners]: what became of the trades we sent
+            self.partners = PartnerHistory(
+                self.config.trade_partners, account_id=self.account_id
             )
 
             # log("getting self")
@@ -272,12 +318,26 @@ class RobloxAPI:
                 f"No id/name in authenticated user response: {e}", url
             ) from e
 
-    def fetch_inventory(self, userid, max_owned=None, max_from_trader=None):
+    # Other players' tradable item pages, shared by every account (see
+    # _tradable_pages): user id -> {"at", "pages", "cursor"}
+    _inventory_pages: dict = {}
+    _inventory_lock = threading.Lock()
+
+    def fetch_inventory(
+        self, userid, max_owned=None, max_from_trader=None, max_worth=None, max_on_hold=None,
+        reuse=False,
+    ):
         """
         Returns a dict of items from the user, will return False if there no scrapable items.
         Raises InventoryUnavailable if the inventory is private or the API keeps failing.
         max_owned / max_from_trader: duplicate limits to use instead of
         [Filtering Items] (counters use the [Inbound Settings] ones).
+        max_worth: returns False once their tradeable items (Rolimons value,
+        RAP for unvalued) add up to more than this ([Finding Traders] Max Trader Value).
+        max_on_hold: returns False once more than this many of their items are
+        on hold (just bought or traded for: [Trade Partners] Max Items On Hold).
+        reuse: use pages any account loaded in the last INVENTORY_CACHE_MINUTES.
+        Each account still filters them with its own settings and items.
         """
         filters = self.config.filter_items
         if max_owned is None:
@@ -292,10 +352,11 @@ class RobloxAPI:
                 duplicates[itemId] += 1
             return duplicates
 
-        cursor = ""
         inventory = {}
 
         trader_duplicates = {}
+        worth = 0
+        on_hold = 0
 
         is_self = False
 
@@ -307,25 +368,7 @@ class RobloxAPI:
             except exceptions_types.RolimonsError as e:
                 raise InventoryUnavailable(userid, e) from e
 
-        while cursor is not None:
-            # NOTE: 100 sometimes has internal server error.
-            inventory_API = f"https://trades.roblox.com/v2/users/{userid}/tradableItems?sortBy=CreationTime&sortOrder=2&limit=50&cursor={cursor}"
-
-            try:
-                page = read_json(self.request_handler.requestAPI(inventory_API))
-                cursor = page.get("nextPageCursor")
-                items = page["items"]
-            except (
-                RobloxAPIError,
-                exceptions_types.NetworkError,
-                InvalidResponse,
-            ) as e:
-                raise InventoryUnavailable(userid, e) from e
-            except (KeyError, AttributeError) as e:
-                raise InventoryUnavailable(
-                    userid, InvalidResponse(f"Bad inventory page: {e}", inventory_API)
-                ) from e
-
+        for items in self._tradable_pages(userid, reuse):
             for item in items:
                 try:
                     itemId = str(item["itemTarget"]["targetId"])
@@ -350,6 +393,12 @@ class RobloxAPI:
                     continue
                 current_demand = item_data["demand"]
 
+                worth += item_data.get("total_value") or 0
+                if max_worth is not None and worth > max_worth:
+                    if self.config.debug["show_scanning_users"]:
+                        log(f"[OWNERS] {userid} has over {max_worth:,.0f} in items, skipping (Max Trader Value)", dontPrint=True)
+                    return False
+
                 # Resolve instance ID
                 instances = item.get("instances")
                 if isinstance(instances, list):
@@ -361,6 +410,11 @@ class RobloxAPI:
                     continue
 
                 if instance.get("isOnHold"):
+                    on_hold += 1
+                    if max_on_hold is not None and on_hold > max_on_hold:
+                        if self.config.debug["show_scanning_users"]:
+                            log(f"[OWNERS] {userid} has over {max_on_hold:g} items on hold, skipping (Max Items On Hold)", dontPrint=True)
+                        return False
                     continue
 
                 uaid = str(instance.get("collectibleItemInstanceId"))
@@ -449,6 +503,59 @@ class RobloxAPI:
 
         return self.rolimon.add_data_to_inventory(inventory, is_self=is_self)
 
+    def _tradable_pages(self, userid, reuse=False):
+        """
+        The user's tradable items, a page at a time. Other players' pages are
+        kept for every account (_inventory_pages); reuse = start from the kept
+        ones while they're fresh, and only ask Roblox for the pages after them.
+        Raises InventoryUnavailable.
+        """
+        entry = None
+        cursor = ""
+        if str(userid) != str(self.account_id):
+            now = time.time()
+            with self._inventory_lock:
+                entry = self._inventory_pages.get(str(userid))
+                fresh = entry and now - entry["at"] < INVENTORY_CACHE_MINUTES * 60
+                if not (reuse and fresh):
+                    entry = {"at": now, "pages": [], "cursor": ""}
+                    for user in [
+                        u for u, e in self._inventory_pages.items()
+                        if now - e["at"] >= INVENTORY_CACHE_MINUTES * 60
+                    ]:
+                        del self._inventory_pages[user]
+                    self._inventory_pages[str(userid)] = entry
+                pages, cursor = list(entry["pages"]), entry["cursor"]
+            yield from pages
+
+        while cursor is not None:
+            # NOTE: 100 sometimes has internal server error.
+            inventory_API = f"https://trades.roblox.com/v2/users/{userid}/tradableItems?sortBy=CreationTime&sortOrder=2&limit=50&cursor={cursor}"
+
+            try:
+                page = read_json(self.request_handler.requestAPI(inventory_API))
+                next_cursor = page.get("nextPageCursor")
+                items = page["items"]
+            except (
+                RobloxAPIError,
+                exceptions_types.NetworkError,
+                InvalidResponse,
+            ) as e:
+                raise InventoryUnavailable(userid, e) from e
+            except (KeyError, AttributeError) as e:
+                raise InventoryUnavailable(
+                    userid, InvalidResponse(f"Bad inventory page: {e}", inventory_API)
+                ) from e
+
+            if entry is not None:
+                with self._inventory_lock:
+                    # Another account may have loaded this page meanwhile
+                    if entry["cursor"] == cursor:
+                        entry["pages"].append(items)
+                        entry["cursor"] = next_cursor
+            cursor = next_cursor
+            yield items
+
     def validate_2fa(self, response):
         """
         Takes a response that has a 2FA challenge and solves it.
@@ -513,6 +620,8 @@ class RobloxAPI:
                 "trade_id": trade["id"],
                 "user_id": trade["user"]["id"],
                 "created": trade["created"],
+                # Declined, Expired, Completed... ([Trade Partners])
+                "status": trade.get("status"),
             }
         return trades
 
@@ -564,6 +673,10 @@ class RobloxAPI:
         trades = self.get_trades(
             "https://trades.roblox.com/v1/trades/inbound?limit=100&sortOrder=Desc"
         )
+        # Forget inbounds that are gone (accepted, declined, countered, expired)
+        waiting = {str(info["trade_id"]) for info in trades.values()}
+        for gone in set(self.inbound_details) - waiting:
+            del self.inbound_details[gone]
 
         scanned = []
         for trade_info in trades.values():
@@ -609,6 +722,22 @@ class RobloxAPI:
                 raise
             except RatioTooLow:
                 continue  # send_generated_trade already logged it
+            except UserCannotTrade as e:
+                if e.ours:
+                    # This account can't trade (no Premium, trade hold), so
+                    # every other counter would be refused too
+                    log(
+                        f"[INBOUND] {self.username} can't trade right now, not countering "
+                        f"anymore this round: {short_error(e)}",
+                        severityNum=2,
+                    )
+                    counter = False
+                else:
+                    log(
+                        f"[INBOUND] {self.username}: skipping trade {inbound['trade_id']}: {short_error(e)}",
+                        severityNum=2,
+                    )
+                continue
             except TradebotError as e:
                 log(
                     f"[INBOUND] {self.username}: skipping trade {inbound['trade_id']}: {short_error(e)}",
@@ -627,11 +756,14 @@ class RobloxAPI:
         Loads one inbound and works out whether it can be accepted.
         created: when they sent it (a timestamp), to spot instant counter-backs.
         """
-        trade_json = read_json(
-            self.request_handler.requestAPI(
-                f"https://trades.roblox.com/v2/trades/{trade_id}"
+        trade_json = self.inbound_details.get(str(trade_id))
+        if trade_json is None:
+            trade_json = read_json(
+                self.request_handler.requestAPI(
+                    f"https://trades.roblox.com/v2/trades/{trade_id}"
+                )
             )
-        )
+            self.inbound_details[str(trade_id)] = trade_json
         trade = self.format_trade_api(trade_json)
         reply = self.counter_history.note_inbound(trader_id, trade_id, created)
         if reply is not None:
@@ -642,6 +774,10 @@ class RobloxAPI:
 
         reason = "Accept Good Trades is off"
         if accept:
+            # Items we've never scanned have no sales data: scan them first
+            # instead of declining for it
+            if self._scan_unscanned_items(trade_json, trade["their_side_item_ids"]):
+                trade = self.format_trade_api(trade_json)
             reason = self._inbound_reject_reason(trade)
             # Accepting can't be undone: make sure prices are fresh, then re-check
             if reason is None and self._rescan_stale_items(
@@ -713,8 +849,19 @@ class RobloxAPI:
                 )
                 continue
 
-            results["accepted"] += 1
             given_away |= inbound["instance_ids"]
+            # Roblox answering the accept doesn't mean the trade went through
+            status = self._accepted_status(trade_id)
+            if status != "Completed":
+                log(
+                    f"[INBOUND] Accepted trade {trade_id} from {inbound['trader_id']}, "
+                    f"but Roblox says it's {status or 'unknown'}, not completed. "
+                    "No webhook (it's posted if it completes later)",
+                    severityNum=2,
+                )
+                continue
+
+            results["accepted"] += 1
             # same counting as fetch_inventory: first copy is 0, each extra +1
             for item_id in map(str, trade["their_side_item_ids"]):
                 owned = self.self_duplicates.get(item_id)
@@ -938,6 +1085,33 @@ class RobloxAPI:
                 time.sleep(1)
         return False
 
+    def _accepted_status(self, trade_id) -> str | None:
+        """
+        Roblox's status for an inbound we just accepted, checked again while
+        it's still Open/Pending/Processing. An accept Roblox answered can still
+        end up "Unknown" without completing. None if it couldn't be loaded.
+        """
+        status = None
+        for _ in range(ACCEPT_CHECKS):
+            time.sleep(ACCEPT_CHECK_SECONDS)
+            try:
+                status = read_json(
+                    self.request_handler.requestAPI(
+                        f"https://trades.roblox.com/v2/trades/{trade_id}"
+                    )
+                ).get("status")
+            except CookieInvalid:
+                raise
+            except TradebotError as e:
+                log(
+                    f"[INBOUND] Couldn't check accepted trade {trade_id}: {short_error(e)}",
+                    dontPrint=True,
+                )
+                continue
+            if status not in ACCEPT_PENDING_STATUSES:
+                return status
+        return status
+
     def _is_our_counter(self, trade) -> bool:
         """True if this outbound is a counter the bot sent (Counter Memory Hours)."""
         history = getattr(self, "counter_history", None)
@@ -949,6 +1123,18 @@ class RobloxAPI:
             trade.get("self_robux") or 0,
         )
         return signature in history.sent(trade["their_id"])
+
+    def _is_loose_counter(self, trade) -> bool:
+        """True if this outbound is a counter sent with lower profit (Lower Profit If No Counter)."""
+        history = getattr(self, "counter_history", None)
+        if history is None:
+            return False
+        signature = trade_signature(
+            trade["self_side_item_ids"],
+            trade["their_side_item_ids"],
+            trade.get("self_robux") or 0,
+        )
+        return signature in history.loose(trade["their_id"])
 
     def _counter_loop_reason(self, trader_id) -> str | None:
         """
@@ -1000,8 +1186,10 @@ class RobloxAPI:
         if not trader_inventory:
             return "failed"
 
+        maker = self.counter_maker
+
         def generate(select_by=None):
-            return self.counter_maker.generate_trade(
+            return maker.generate_trade(
                 self.account_inventory,
                 trader_inventory,
                 counter_trade=True,
@@ -1020,6 +1208,14 @@ class RobloxAPI:
             )
 
         generated_trade = generate()
+        loosened = None
+        if not generated_trade and self.config.inbounds.get("Lower_Profit_If_No_Counter"):
+            for maker, loosened in self._loose_counter_makers():
+                generated_trade = generate()
+                if generated_trade:
+                    break
+            if not generated_trade:
+                maker, loosened = self.counter_maker, None
         if not generated_trade:
             if not self.config.inbounds["Decline_If_No_Counter"]:
                 log(
@@ -1044,6 +1240,7 @@ class RobloxAPI:
                 [trader_inventory[k]["item_id"] for k in generated_trade["their_side"]],
                 generated_trade["self_robux"],
             ),
+            loose=bool(loosened),
         )
         counter = dict(
             generated_trade,
@@ -1058,14 +1255,36 @@ class RobloxAPI:
             ],
         )
         header = f"[INBOUND] {self.username} countered trade {trade_id} from {trader_id}"
+        if loosened:
+            header += f" with lower profit ({loosened_text(loosened)})"
         try:
             log(trade_lines(header, *self.trade_fields(counter)))
         except (TradebotError, KeyError, TypeError, ValueError):
             log(header)
         self.post_trade_webhook(
-            "Send_Webhook", counter, "Countered a trade ({profit} profit)", color=3
+            "Send_Webhook",
+            counter,
+            "Countered a trade with lower profit ({profit} profit)"
+            if loosened
+            else "Countered a trade ({profit} profit)",
+            color=3,
+            extra_fields=(
+                {"Profit lowered": (loosened_text(loosened), False)} if loosened else None
+            ),
         )
         return "countered"
+
+    def _loose_counter_makers(self):
+        """
+        [Inbounds] Lower Profit If No Counter: counter makers with the
+        minimums that blocked every counter lowered, gentlest first (see
+        loose_makers).
+        """
+        return loose_makers(
+            self.counter_maker,
+            getattr(self.counter_maker, "last_failed", None) or {},
+            self.config.inbounds.get("Lowest_Profit_Share", 0),
+        )
 
     def trade_fields(self, trade) -> tuple[dict, int]:
         """(webhook fields, overall profit) for an inbound or counter trade."""
@@ -1203,7 +1422,7 @@ class RobloxAPI:
         Returns the trade that was sent. Raises like send_trade.
         """
         def send(trade):
-            self.send_trade(
+            trade["trade_id"] = self.send_trade(
                 trader_id,
                 trade["self_side"],
                 trade["their_side"],
@@ -1211,6 +1430,18 @@ class RobloxAPI:
                 counter_trade=counter_id is not None,
                 counter_id=counter_id,
             )
+            partners = getattr(self, "partners", None)
+            if partners is not None:
+                partners.record_sent(
+                    trade["trade_id"],
+                    trader_id,
+                    source=generated_trade.get("source")
+                    or ("counter" if counter_id is not None else "unknown"),
+                    online=generated_trade.get("online"),
+                    priority=generated_trade.get("priority", False),
+                    traits=generated_trade.get("traits"),
+                    view=trade_view(trade),
+                )
             return trade
 
         def ratio(trade):
@@ -1289,14 +1520,26 @@ class RobloxAPI:
             )
             self.account_robux = 0
 
-    def get_recent_traders(self, max_days_since=5):
+    def get_recent_traders(self, max_days_since=None):
         """
-        Remembers everyone you traded with (inbound, outbound or finished) in
-        the last max_days_since days, so the bot doesn't send them another trade.
+        Remembers everyone the bot shouldn't send a trade to yet, so it skips
+        them ([Trade Partners]):
+          - our sent trades with a known result keep their trader away for
+            that result's cooldown; Max Declines keeps them away for good
+          - any other trade (inbound, still open, or sent before the bot
+            remembered results) for Default Cooldown Days
+        Also records what became of our sent trades.
         """
+        partners = getattr(self, "partners", None)
+        if max_days_since is None:
+            max_days_since = (
+                partners.settings["Default_Cooldown_Days"] if partners is not None else 5
+            )
 
         check_urls = [
             "https://trades.roblox.com/v1/trades/inactive?limit=100&sortOrder=Desc",
+            # Accepted trades are only listed here, never under inactive
+            "https://trades.roblox.com/v1/trades/completed?limit=100&sortOrder=Desc",
             "https://trades.roblox.com/v1/trades/outbound?limit=100&sortOrder=Desc",
             "https://trades.roblox.com/v1/trades/inbound?cursor=&limit=100&sortOrder=Desc",
         ]
@@ -1314,9 +1557,22 @@ class RobloxAPI:
                 )
                 continue
 
+            if partners is not None and "inactive" in url:
+                learned = partners.note_outcomes(
+                    {t: info.get("status") for t, info in trades.items()}
+                )
+                if learned:
+                    log(f"[PARTNERS] {self.username}: {learned} sent trade(s) got a result", dontPrint=True)
+            elif partners is not None and "completed" in url:
+                accepted = partners.note_outcomes({t: "Completed" for t in trades})
+                if accepted:
+                    log(f"[PARTNERS] {self.username}: {accepted} sent trade(s) were accepted")
+
             for trade_id, trade_info in trades.items():
                 trader_id = trade_info["user_id"]
                 created = trade_info["created"]
+                if partners is not None and partners.known_outcome(trade_id):
+                    continue  # its result's cooldown decides (on_cooldown)
 
                 timestamp_format = datetime.fromisoformat(
                     created.replace("Z", "+00:00")
@@ -1331,6 +1587,11 @@ class RobloxAPI:
                     and trader_id not in self.all_cached_traders
                 ):
                     self.all_cached_traders.add(trader_id)
+        if partners is not None:
+            self.all_cached_traders.update(partners.on_cooldown())
+        # Before the trader scan adds everyone it checks: our other accounts
+        # skip these players too (Doggo.traded_elsewhere)
+        self.recent_traders = set(self.all_cached_traders)
 
     def format_trade_api(self, trade_json):
         """
@@ -1420,6 +1681,9 @@ class RobloxAPI:
         )
 
         if unlogged_trades:
+            partners = getattr(self, "partners", None)
+            if partners is not None:
+                partners.note_outcomes({t: "Completed" for t in unlogged_trades})
             # Items changed hands, so refresh what we own
             try:
                 self.refresh_self_inventory()
@@ -1454,6 +1718,10 @@ class RobloxAPI:
             formatted_trade,
             self.rolimon.item_data,
             self.rolimon.projected_json.read_cached(),
+        )
+        log(
+            f"[COMPLETED] {self.username}: trade {trade_id} with "
+            f"{formatted_trade['their_id']} completed ({total_profit} profit)"
         )
         embed = self.discord_webhook.setup_embed(
             title=f"Trade Completed ({total_profit} profit)",
@@ -1628,6 +1896,55 @@ class RobloxAPI:
         finally:
             time.sleep(1.5)
 
+    def _trade_collectible_id(self, trade_json, item_id) -> str | None:
+        """The collectibleItemId of an item in this trade, looked up if Roblox left it out."""
+        item_type, target_id = item_id.split(":", 1)
+        for key in ("participantAOffer", "participantBOffer"):
+            for item in (trade_json.get(key) or {}).get("items") or []:
+                target = item.get("itemTarget") or {}
+                if str(target.get("targetId")) == target_id and item.get(
+                    "collectibleItemId"
+                ):
+                    return item["collectibleItemId"]
+        if item_type == "2":
+            return self.bundle_collectible_id(target_id)
+        try:
+            details = read_json(
+                self.request_handler.requestAPI(
+                    f"https://economy.roblox.com/v2/assets/{target_id}/details"
+                )
+            )
+        except CookieInvalid:
+            raise
+        except TradebotError as e:
+            log(f"[INBOUND] Couldn't look up {item_id}: {e}", severityNum=2)
+            return None
+        return details.get("CollectibleItemId") or details.get("collectibleItemId")
+
+    def _scan_unscanned_items(self, trade_json, item_ids) -> bool:
+        """
+        Scans sales history for items that have never been scanned.
+        Returns True if any were scanned.
+        """
+        projected_data = self.rolimon.projected_json.read_cached()
+        scanned = False
+        for item_id in set(map(str, item_ids)):
+            if projected_data.get(item_id):
+                continue
+            collectible_id = self._trade_collectible_id(trade_json, item_id)
+            if not collectible_id:
+                continue
+            log(f"[INBOUND] Scanning {item_id}, no sales data saved yet", dontPrint=True)
+            try:
+                self.is_projected_api(collectibleId=collectible_id, item_id=item_id)
+            except CookieInvalid:
+                raise
+            except TradebotError as e:
+                log(f"[INBOUND] Scan of {item_id} failed: {e}", severityNum=2)
+                continue
+            scanned = True
+        return scanned
+
     def _rescan_stale_items(self, item_ids) -> bool:
         """
         Re-scans price history for items whose projected/algorithm data is
@@ -1654,6 +1971,7 @@ class RobloxAPI:
             "Detect_Rolimons_Projecteds"
         ]
         check_valued = self.config.projected_detection.get("Check_Valued_Items", False)
+        min_price_difference = self.config.projected_detection.get("MinPriceDifference")
         projected_data = self.rolimon.projected_json.read_cached()
         projected = []
         for item_id in map(str, item_ids):
@@ -1662,7 +1980,11 @@ class RobloxAPI:
                 continue  # valued: priced by Rolimons ([Projected] Check Valued Items)
             rolimons_flag = item.get("projected")
             scanned_flag = (projected_data.get(item_id) or {}).get("is_projected")
-            if scanned_flag or (use_rolimons_flag and rolimons_flag):
+            if (
+                scanned_flag
+                or (use_rolimons_flag and rolimons_flag)
+                or rolimons_api.price_far_from_rap(item, min_price_difference)
+            ):
                 projected.append(item_id)
         return projected
 
@@ -1674,6 +1996,9 @@ class RobloxAPI:
             "filter_items": self.config.filter_items,
             "projected_detection": self.config.projected_detection,
         }
+        mass = getattr(self.config, "mass_sender", None) or {}
+        if mass.get("Enabled"):
+            settings["mass_gains"] = mass.get("Gains")
         raw = json.dumps(settings, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -1695,6 +2020,33 @@ class RobloxAPI:
             state_file.write_data(state)
             log(f"[OUTBOUND] Config changed for {self.username}", dontPrint=True)
         return entry["changed_at"]
+
+    def remember_mass_trade(self, trade_id):
+        """Notes a trade the [Mass Sender] sent (see is_mass_trade)."""
+        if trade_id is None:
+            return
+        try:
+            with _mass_trades_lock:
+                state_file = JsonHandler(MASS_TRADES_FILE)
+                state = state_file.read_data()
+                cutoff = time.time() - MASS_TRADE_DAYS * SECONDS_PER_DAY
+                trades = {
+                    tid: sent_at
+                    for tid, sent_at in (state.get(str(self.account_id)) or {}).items()
+                    if isinstance(sent_at, (int, float)) and sent_at >= cutoff
+                }
+                trades[str(trade_id)] = time.time()
+                state[str(self.account_id)] = trades
+                state_file.write_data(state)
+        except (OSError, TradebotError) as e:
+            log(f"[MASS] Couldn't save mass trade {trade_id}: {e}", dontPrint=True)
+
+    def is_mass_trade(self, trade_id) -> bool:
+        """True if the [Mass Sender] sent this trade."""
+        if trade_id is None:
+            return False
+        sent = JsonHandler(MASS_TRADES_FILE).read_cached().get(str(self.account_id)) or {}
+        return str(trade_id) in sent
 
     def _remember_sent_config(self, trade_id):
         """Saves which config a trade was sent under (see _sent_before_config_change)."""
@@ -1823,7 +2175,14 @@ class RobloxAPI:
                 return True
             return False
 
-        checker = self.counter_checker if is_counter else self.outbound_trader
+        checker = self.outbound_trader
+        if is_counter:
+            checker = self.counter_checker
+            if self._is_loose_counter(formatted_trade):
+                checker = getattr(self, "loose_counter_checker", checker)
+        elif getattr(self, "mass_checker", None) and self.is_mass_trade(trade_id):
+            # Sent by the [Mass Sender]: judged by its gains
+            checker = self.mass_checker
         valid_trade, reason = checker.validate_trade(
             self_rap=formatted_trade["self_rap"],
             self_rap_algo=formatted_trade["self_rap_algo"],
@@ -1974,6 +2333,12 @@ class RobloxAPI:
         recent_sales = [p for p in sales_data if p["date"] >= cutoff]
         recent_volume = [p for p in volume_data if p["date"] >= cutoff]
 
+        # Daily sales = sales in the window / days in it (younger items: their
+        # age). Same as Rolimons' Avg Daily Sales.
+        oldest = volume_data[-1]["date"] if volume_data else time.time()
+        days = min(history_days, max(1.0, (time.time() - oldest) / SECONDS_IN_DAY))
+        daily_sales = round(sum(p["value"] for p in recent_volume) / days, 2)
+
         result = SalesVolumeAnalyzer(recent_sales, recent_volume, item_id).process()
         if not result["value"]:
             # Too few recent sales to find any dips: use the whole history
@@ -1982,7 +2347,7 @@ class RobloxAPI:
             result = SalesVolumeAnalyzer(sales_data, volume_data, item_id).process()
 
         result_value = result["value"]
-        result_volume = result["volume"]
+        result_volume = daily_sales
         result_timestamp = result["timestamp"]
 
         if len(recent_volume) > 1:
@@ -2041,6 +2406,15 @@ class RobloxAPI:
         """Where the owner scan of each item got to ([Getting Owners of Items])."""
         return OwnerPages(self.config.scan_items.get("Remember_Scanned_Owners_Days", 3))
 
+    def mass_owner_pages(self) -> OwnerPages:
+        """
+        Where the [Mass Sender] got to on each target item. Once every owner
+        had a trade, the item waits Resend After Days before starting over.
+        """
+        return OwnerPages(
+            self.config.mass_sender.get("Resend_After_Days", 7), file=MASS_OWNERS_FILE
+        )
+
     # bundle id -> its collectible item id (they don't change)
     _bundle_collectible_ids: dict = {}
 
@@ -2067,19 +2441,21 @@ class RobloxAPI:
         self._bundle_collectible_ids[bundle_id] = collectible_id
         return collectible_id
 
-    def get_active_traders(self, item, owners):
+    def get_active_traders(self, item, owners, every_owner=False, memory=None):
         """
         Reads the item's next owner pages ([Getting Owners of Items] Owner
         Pages Per Scan) and adds every owner on them who got it recently.
         Bundles: their resellers instead (Roblox doesn't list bundle owners).
         Carries on from the page the last scan of this item stopped at
         (owner_pages.OwnerPages), so the same owners aren't read twice.
+        every_owner: every owner, not only recent ones ([Mass Sender]).
+        memory: where the scan progress is kept (default: the normal owner scan).
         Returns owners, or None if Roblox wouldn't list them.
         """
         settings = self.config.scan_items
         pages_per_scan = max(1, settings.get("Owner_Pages_Per_Scan") or 2)
         recent = timedelta(days=settings.get("Recent_Owner_Days") or 7)
-        memory = self.owner_pages()
+        memory = memory or self.owner_pages()
 
         item_id = item["original_asset_id"]
         page_cursor = memory.start(item_id)
@@ -2138,11 +2514,12 @@ class RobloxAPI:
                     continue
                 # Got the item recently = likely still trading
                 got_it = datetime.fromisoformat(asset["updated"].replace("Z", "+00:00"))
-                if now - got_it.replace(tzinfo=None) < recent:
+                if every_owner or now - got_it.replace(tzinfo=None) < recent:
                     owners.append(owner_id)
 
-            # Next time starts on the next page (None = every owner was read)
-            page_cursor = page.get("nextPageCursor")
+            # Next time starts on the next page (None = every owner was read).
+            # The resellers API ends with "" instead of null
+            page_cursor = page.get("nextPageCursor") or None
             memory.save(item_id, page_cursor)
             if page_cursor is None:
                 break

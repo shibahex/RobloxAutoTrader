@@ -18,8 +18,10 @@ Everything else is tweaking:
 | [[Picking Trades]](filtering-generated-trades.md) | How long the bot searches, and which trade it picks. |
 | [[Items]](filtering-items.md) | Items the bot won't trade for or give away. |
 | [[Finding Traders]](getting-owners-of-items.md) | How the bot finds people to trade with, and who it skips. |
+| [[Trade Partners]](trade-partners.md) | Who gets your ~100 daily trades: cooldowns, who's online, picking the best trader, pacing. |
 | [[Projected]](projected-detection.md) | Avoiding items with faked prices. |
 | [[Inbounds]](inbound-settings.md) | Accepting and countering trades sent to you. |
+| [[Mass Sender]](mass-sender.md) | Sending a trade to every owner of items you want, before normal trading. |
 | [[Outbounds]](outbound-settings.md) | When to cancel trades you've sent. |
 | [[Trade Ads]](trade-ads.md) | Posting Rolimons trade ads. |
 | [[Discord]](discord.md) | Webhook notifications. |
@@ -93,93 +95,4 @@ From the last 90 days of that history (`[Items]` `Sales History Days`; the whole
 | **Sales gap** | The average number of days between days that had sales. |
 
 ## Settings that do nothing
-Older configs (maybe yours) have settings the bot loads but never uses. They don't change any trades and can be deleted. Two side effects while they're there: an invalid value still stops the bot from starting, and changing one counts as a config change for `Keep Trades On Config Change`.
-
-| Setting | Section |
-|---|---|
-| `Robux Divide Percentage` | [Trade Rules](trading-settings.md) |
-| `Scrape Rolimon Ads` | [Finding Traders](getting-owners-of-items.md) |
-| `MinPriceDifference` | [Projected](projected-detection.md) |
-| `Enable Mass Sending`, `Always send`, `Always Receive` | `[Mass Sender]`, a section the bot reads but doesn't use |
-
-## Old setting names
-Older configs use older names. They still work, so you don't have to change anything. If a file has both, the new name wins.
-
-| Old | New |
-|---|---|
-| `[Trading Settings]` `Minimum Overall Value Gain` | `[Profit]` `Min Overall Profit` |
-| `[Trading Settings]` `Maximum Overall Value Gain` | `[Profit]` `Max Overall Profit` |
-| `[Trading Settings]` `Minimum Value Gain` | `[Profit]` `Min Value Profit` |
-| `[Trading Settings]` `Maximum Value Gain` | `[Profit]` `Max Value Profit` |
-| `[Trading Settings]` `Minimum RAP Gain` | `[Profit]` `Min RAP Profit` |
-| `[Trading Settings]` `Maximum RAP Gain` | `[Profit]` `Max RAP Profit` |
-| `[Trading Settings]` `Minimum Rap Algorithm Gain` | `[Profit]` `Min Algorithm Profit` |
-| `[Trading Settings]` `Maximum Rap Algorithm Gain` | `[Profit]` `Max Algorithm Profit` |
-| `[Trading Settings]` `Skip Value Gain When No Valued Items` | `[Profit]` `Skip Value Profit If No Valued Items` |
-| `[Trading Settings]` `RAP Algorithm for Valued Items` | `[Profit]` `Algorithm For Valued Items` |
-| `[Trading Settings]` `Minimum Items on Your Side` | `[Trade Rules]` `Min Items Yours` |
-| `[Trading Settings]` `Maximum Items on Your Side` | `[Trade Rules]` `Max Items Yours` |
-| `[Trading Settings]` `Minimum Items on Their Side` | `[Trade Rules]` `Min Items Theirs` |
-| `[Trading Settings]` `Maximum Items on Their Side` | `[Trade Rules]` `Max Items Theirs` |
-| `[Trading Settings]` `Trade Robux` | `[Trade Rules]` `Add Robux` |
-| `[Trading Settings]` `Max Robux` | `[Trade Rules]` `Max Robux` |
-| `[Trading Settings]` `Robux Divide Percentage` | `[Trade Rules]` `Robux Divide Percentage` |
-| `[Trading Settings]` `Min Overall Value Score Percentage` | `[Trade Rules]` `Min Overall Score` |
-| `[Trading Settings]` `Max Overall Value Score Percentage` | `[Trade Rules]` `Max Overall Score` |
-| `[Trading Settings]` `Min RAP Score Percentage` | `[Trade Rules]` `Min RAP Score` |
-| `[Trading Settings]` `Max RAP Score Percentage` | `[Trade Rules]` `Max RAP Score` |
-| `[Trading Settings]` `Minimum Value Sum Of Trade` | `[Trade Rules]` `Min Trade Value` |
-| `[Trading Settings]` `Minimum Rap Sum Of Trade` | `[Trade Rules]` `Min Trade RAP` |
-| `[Trading Settings]` `Trade For Faces` | `[Trade Rules]` `Receive Faces` |
-| `[Trading Settings]` `Trade For Gears` | `[Trade Rules]` `Receive Gears` |
-| `[Filtering Generated Trades]` `Max Seconds Spent on One User` | `[Picking Trades]` `Max Seconds Per Account` |
-| `[Filtering Generated Trades]` `Max Seconds Spent on Generating Trades` | `[Picking Trades]` `Max Seconds Per Trader` |
-| `[Filtering Generated Trades]` `Max Valid Trades` | `[Picking Trades]` `Stop After Passing Trades` |
-| `[Filtering Generated Trades]` `Select Trade Using` | `[Picking Trades]` `Pick Trade By` |
-| `[Filtering Generated Trades]` `Outbound Variety` | `[Picking Trades]` `Outbound Variety` |
-| `[Filtering Items]` `NFT` | `[Items]` `Never Give` |
-| `[Filtering Items]` `NFR` | `[Items]` `Never Receive` |
-| `[Filtering Items]` `Maximum Amount of Duplicate Items` | `[Items]` `Max Duplicates Owned` |
-| `[Filtering Items]` `Maximum Amount of Trader Duplicate Items` | `[Items]` `Max Duplicates From Trader` |
-| `[Filtering Items]` `Minimum Valued Item Demand` | `[Items]` `Min Demand` |
-| `[Filtering Items]` `Minimum Daily Sales of Item` | `[Items]` `Min Daily Sales` |
-| `[Filtering Items]` `Maximum Average Gaps in Sales` | `[Items]` `Max Days Between Sales` |
-| `[Getting Owners of Items]` `Minimum Value of Item` | `[Finding Traders]` `Min Item Value` |
-| `[Getting Owners of Items]` `Minimum Rap of Item` | `[Finding Traders]` `Min Item RAP` |
-| `[Getting Owners of Items]` `Minimum Owners of Item` | `[Finding Traders]` `Min Item Owners` |
-| `[Getting Owners of Items]` `Minimum Demand of Item` | `[Finding Traders]` `Min Item Demand` |
-| `[Getting Owners of Items]` `Minimum Trend of Item` | `[Finding Traders]` `Min Item Trend` |
-| `[Getting Owners of Items]` `Scan Type` | `[Finding Traders]` `Scan Type` |
-| `[Getting Owners of Items]` `Scan Rares` | `[Finding Traders]` `Scan Rares` |
-| `[Getting Owners of Items]` `Scrape Rolimon Ads` | `[Finding Traders]` `Scrape Rolimon Ads` |
-| `[Getting Owners of Items]` `Owner Pages Per Scan` | `[Finding Traders]` `Owner Pages Per Scan` |
-| `[Getting Owners of Items]` `Recent Owner Days` | `[Finding Traders]` `Recent Owner Days` |
-| `[Getting Owners of Items]` `Remember Scanned Owners Days` | `[Finding Traders]` `Remember Scanned Owners Days` |
-| `[Filtering Users]` `Minimum Total Items` | `[Finding Traders]` `Min Trader Items` |
-| `[Projected Detection]` `Detect Rolimons Projecteds` | `[Projected]` `Use Rolimons Projected Flag` |
-| `[Projected Detection]` `Maximum Graph Difference` | `[Projected]` `Max Price Rise` |
-| `[Projected Detection]` `Minimum Graph Difference` | `[Projected]` `Max Price Drop` |
-| `[Inbound Settings]` `Minimum Overall Value Gain` | `[Inbounds]` `Min Overall Profit` |
-| `[Inbound Settings]` `Maximum Overall Value Gain` | `[Inbounds]` `Max Overall Profit` |
-| `[Inbound Settings]` `Minimum Value Gain` | `[Inbounds]` `Min Value Profit` |
-| `[Inbound Settings]` `Maximum Value Gain` | `[Inbounds]` `Max Value Profit` |
-| `[Inbound Settings]` `Minimum RAP Gain` | `[Inbounds]` `Min RAP Profit` |
-| `[Inbound Settings]` `Maximum RAP Gain` | `[Inbounds]` `Max RAP Profit` |
-| `[Inbound Settings]` `Minimum Rap Algorithm Gain` | `[Inbounds]` `Min Algorithm Profit` |
-| `[Inbound Settings]` `Maximum Rap Algorithm Gain` | `[Inbounds]` `Max Algorithm Profit` |
-| `[Inbound Settings]` `Accept Valid Trades` | `[Inbounds]` `Accept Good Trades` |
-| `[Inbound Settings]` `Counter Trades` | `[Inbounds]` `Counter` |
-| `[Inbound Settings]` `Dont Counter Wins` | `[Inbounds]` `Skip Countering Wins` |
-| `[Inbound Settings]` `Decline If No Counter` | `[Inbounds]` `Decline If No Counter` |
-| `[Inbound Settings]` `Maximum Amount of Duplicate Items` | `[Inbounds]` `Max Duplicates Owned` |
-| `[Inbound Settings]` `Maximum Amount of Trader Duplicate Items` | `[Inbounds]` `Max Duplicates From Trader` |
-| `[Inbound Settings]` `Max Counters Per Trader` | `[Inbounds]` `Max Counters Per Trader` |
-| `[Inbound Settings]` `Instant Reply Minutes` | `[Inbounds]` `Bot Reply Minutes` |
-| `[Inbound Settings]` `Instant Replies To Call It A Bot` | `[Inbounds]` `Bot Replies` |
-| `[Inbound Settings]` `Counter Memory Hours` | `[Inbounds]` `Counter Memory Hours` |
-| `[Inbound Settings]` `Check Inbounds Every Minutes` | `[Inbounds]` `Check Every Minutes` |
-| `[Outbound Settings]` `Outbound Minimum Gain Offset to Cancel` | `[Outbounds]` `Overall And RAP Cancel Offset` |
-| `[Outbound Settings]` `RAP Algorithm Gain Offset to Cancel` | `[Outbounds]` `Algorithm Cancel Offset` |
-| `[Outbound Settings]` `Keep Trades Sent Before Config Change` | `[Outbounds]` `Keep Trades On Config Change` |
-| `[Outbound Settings]` `Cancel If Receiving Item Becomes Projected` | `[Outbounds]` `Cancel If Receiving Projected` |
-| `[Outbound Settings]` `Cancel If Sending Item Becomes Projected` | `[Outbounds]` `Cancel If Sending Projected` |
+`[Trade Rules]` `Robux Divide Percentage` in older configs isn't read anymore and can be deleted. [`Robux Divider`](trading-settings.md#robux) replaced it; it works differently, so the old value isn't carried over (the default is `4`, the same as before).

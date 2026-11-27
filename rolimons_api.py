@@ -17,6 +17,24 @@ import time
 RESCAN_AFTER_SECONDS = 2 * 86400
 
 
+def price_far_from_rap(item: dict, limit) -> bool:
+    """
+    [Projected] Min Price Difference: a RAP item (no Rolimons value) whose
+    lowest price is at least this far from its RAP, above or below. Between
+    -1 and 1 = a share of RAP (0.3 = 30%), otherwise Robux. None = off.
+    Items nobody is selling (no lowest price) can't be compared.
+    """
+    if not isinstance(limit, (int, float)) or isinstance(limit, bool) or not limit:
+        return False
+    if item.get("rolimons_value", item.get("value")):
+        return False
+    price, rap = item.get("best_price"), item.get("rap")
+    if not price or price <= 0 or not rap or rap <= 0:
+        return False
+    difference, limit = abs(price - rap), abs(limit)
+    return difference / rap >= limit if limit < 1 else difference >= limit
+
+
 class Item:
     def __init__(
         self,
@@ -143,10 +161,12 @@ class RolimonAPI:
         self.scanned_items_for_owners = {}
         # print(self.config.filter_users)
 
-    def return_item_to_scan(self, skip=()) -> Item:
+    def return_item_to_scan(self, skip=(), weight=None) -> Item:
         """
         A random item to find owners of.
         skip: ids of items whose owners were all read already.
+        weight(item id): how much more likely the item is picked ([Trade
+        Partners] Learn Items: items whose owners accept more often).
         """
         minimum_value = self.config.scan_items["Minimum_Value_of_Item"]
         minimum_rap = self.config.scan_items["Minimum_Rap_of_Item"]
@@ -204,6 +224,11 @@ class RolimonAPI:
             )
 
         # TODO: add into table with timestamp and if we get the same item check if the time has been 30 minutes and if it has remove and return it
+        if weight is not None:
+            return random.choices(
+                filtered_items,
+                weights=[weight(item.get("item_id")) for item in filtered_items],
+            )[0]
         return random.choice(filtered_items)
         # print(filtered_items)
 
@@ -281,6 +306,7 @@ class RolimonAPI:
         max_sales_gap = self.config.filter_items["MaxSalesGap"]
         rap_algo_for_valued = self.config.trading["Rap_Algo_For_Valued"]
         check_valued = self.config.projected_detection.get("Check_Valued_Items", False)
+        min_price_difference = self.config.projected_detection.get("MinPriceDifference")
         for item in inventory:
             asset_id = inventory[item]["item_id"]
             if asset_id not in self.item_data:
@@ -344,6 +370,11 @@ class RolimonAPI:
             # [Projected] Check Valued Items off: valued items never count
             if is_projected and value != 0 and not check_valued:
                 is_projected = False
+            # Lowest price far from RAP (RAP items only)
+            if not is_projected and price_far_from_rap(
+                self.item_data[asset_id], min_price_difference
+            ):
+                is_projected = True
 
             if not is_self:
                 # Sales checks only apply to RAP items (value 0); None = no limit

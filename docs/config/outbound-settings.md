@@ -15,7 +15,7 @@ Maximums and score % aren't checked.
 |---|---|
 | `Overall And RAP Cancel Offset` | How far a sent trade's profit can drop below `Min RAP Profit` and `Min Overall Profit` before it's cancelled. Between 0 and 1 = a share of the minimum (`0.02` = 2% under it); otherwise Robux. |
 | `Algorithm Cancel Offset` | Same, for `Min Algorithm Profit`. |
-| `Keep Trades On Config Change` | `True` = changing your config doesn't cancel the trades you already sent. They're only cancelled if they turn into a loss (or would give you a projected item). `False` = they must pass your new settings too. Older configs call this `Only Cancel Losing Trades After Config Change`, which still works. |
+| `Keep Trades On Config Change` | `True` = changing your config doesn't cancel the trades you already sent. They're only cancelled if they turn into a loss (or would give you a projected item). `False` = they must pass your new settings too. |
 | `Cancel If Receiving Projected` | `True` (default) = cancel when an item you'd receive becomes projected. `False` = keep judging the trade like any other; the RAP algorithm value already ignores a pushed-up RAP. |
 | `Cancel If Sending Projected` | `True` = cancel when an item you're sending becomes projected. Default `False`. |
 

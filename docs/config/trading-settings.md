@@ -41,14 +41,11 @@ Each number has a minimum and a maximum gain. They're checked separately, and a 
 |---|---|
 | `Add Robux` | `True` adds Robux to your side when you'd receive more RAP than you give. |
 | `Max Robux` | The most Robux it adds to one trade. |
+| `Robux Divider` | How much of the RAP gap to pay: the amount is (their RAP − your RAP) ÷ this. Bigger = less Robux. Must be above 0. Default `4` (a quarter of the gap). |
 
-The amount is (their RAP − your RAP) ÷ 4, capped at half your side's RAP and at `Max Robux`.
+The amount is (their RAP − your RAP) ÷ `Robux Divider`, capped at half your side's RAP and at `Max Robux`. Example: they give 3,000 RAP, you give 2,000, divider 4 → 250 Robux.
 
 The Robux counts as part of your side in the RAP, Overall Value and RAP Algorithm gains and the score percentages, so a trade still has to pass your minimums after paying it. Value gain doesn't include it, since Value only counts Rolimons values. Robux the other person adds (on inbounds) counts for you the same way.
-
-| Setting | What it does |
-|---|---|
-| `Robux Divide Percentage` | **Does nothing.** It's in older configs, but the bot always divides by 4. Safe to delete. |
 
 ## Score percentages
 Score measures how uneven a trade is, as a percent of the whole trade:

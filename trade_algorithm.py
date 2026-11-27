@@ -1,5 +1,6 @@
 import itertools
 import collections
+import copy
 import functools
 from collections import Counter
 from handler.counter_history import trade_signature
@@ -9,6 +10,7 @@ import math
 import random
 import time
 from handler.handle_logs import log
+from handler.trade_partners import our_profit
 
 
 # Their side's combinations are worked out once and reused when there are at
@@ -41,6 +43,8 @@ SELECT_TRADE_OPTIONS = (
     "lowest_overall_gain",
     "highest_value_gain",
     "lowest_value_gain",
+    "highest_likely_profit",
+    "highest_accept_chance",
     "upgrade",
     "downgrade",
 )
@@ -86,6 +90,12 @@ PICK_KEYS = {
     "lowest_value_gain": lambda trade: (
         trade["self_value"] == 0 and trade["their_value"] == 0,
         _value_gain(trade),
+    ),
+    # [Trade Partners]: accept chance x our profit, and the accept chance
+    # alone (learned from results). Without one, every trade counts as sure
+    "highest_likely_profit": lambda trade: -trade.get("likely_profit", our_profit(trade)),
+    "highest_accept_chance": lambda trade: (
+        -trade.get("accept_chance", 1.0), -our_profit(trade)
     ),
     # Most items on their side compared to ours
     # Upgrade: you give more items and get fewer (bigger) ones back
@@ -321,6 +331,114 @@ def failed_stats(failed) -> dict:
     return {"tried": sum(counts.values()), "failed": counts, "only": {}}
 
 
+# [Inbounds] Lower Profit If No Counter: the TradeMaker minimum behind each
+# "below min" reason
+LOOSE_MINIMUMS = {
+    "value_gain": "min_value_gain",
+    "overall_gain": "min_overall_gain",
+    "rap_gain": "min_rap_gain",
+    "algo_gain": "min_algo_gain",
+}
+# Steps from your profit down to Lowest Profit Percent
+LOOSE_STEPS = 3
+# However low it goes, a counter still wins this in Overall Value and RAP
+# (a gain setting: 0.001 = 0.1% of what you give)
+LOOSE_MIN_WIN = 0.001
+# What a sent lowered counter is judged by: still a win, nothing else
+LOOSE_COUNTER_GAINS = {
+    "Minimum_Value_Gain": None,
+    "Minimum_Algo_Gain": None,
+    "Minimum_RAP_Gain": LOOSE_MIN_WIN,
+    "Minimum_Overall_Gain": LOOSE_MIN_WIN,
+}
+
+
+def loosen_minimum(minimum, share):
+    """
+    A gain minimum lowered to share (0-1) of itself, rounded up so it never
+    goes below that share. Minimums at or below 0 stay; one lowered to 0 is
+    dropped (None). A percentage stays one.
+    """
+    if minimum is None or minimum <= 0:
+        return minimum
+    if minimum < 1:  # a percentage (see gain_bounds)
+        return minimum * share or None
+    return math.ceil(round(minimum * share, 6)) or None
+
+
+def with_floor(minimum, floor):
+    """
+    minimum, raised to floor when it allows less: not set, a loss, or a
+    smaller percentage. A minimum of 1+ Robux is already a win and stays.
+    """
+    if floor is None:
+        return minimum
+    if minimum is None or minimum <= 0 or minimum < 1 and minimum < floor:
+        return floor
+    return minimum
+
+
+def loose_makers(maker, failed, lowest=0.0, floors=None):
+    """
+    [Inbounds] Lower Profit If No Counter: copies of maker with lower
+    minimums, to try in order when no trade passed maker. Yields (maker copy,
+    {reason: (before, after)}). Only the minimums that failed trades are
+    lowered: first the one that alone blocked the most (Sole Failure), a step
+    at a time down to lowest (Lowest Profit Percent as a share, 0 = off),
+    then every failing one together. floors: {reason: minimum} every copy
+    keeps (default: a LOOSE_MIN_WIN win in Overall Value and RAP).
+    """
+    if floors is None:
+        floors = {"overall_gain": LOOSE_MIN_WIN, "rap_gain": LOOSE_MIN_WIN}
+    stats = failed_stats(failed)
+    failing = [r for r, n in stats["failed"].items() if n and r in LOOSE_MINIMUMS]
+    if not failing:
+        return
+    sole = [r for r in failing if stats["only"].get(r)]
+    plans = []
+    if sole:
+        plans.append([max(sole, key=lambda r: stats["only"][r])])
+    if not sole or len(failing) > 1:
+        plans.append(failing)
+
+    seen = set()
+    for reasons in plans:
+        for step in range(1, LOOSE_STEPS + 1):
+            share = 1 - step / LOOSE_STEPS * (1 - lowest)
+            settings = {
+                attr: getattr(maker, attr, None) for attr in LOOSE_MINIMUMS.values()
+            }
+            for reason in reasons:
+                attr = LOOSE_MINIMUMS[reason]
+                settings[attr] = loosen_minimum(settings[attr], share)
+            for reason, floor in floors.items():
+                attr = LOOSE_MINIMUMS[reason]
+                settings[attr] = with_floor(settings[attr], floor)
+            changes = {
+                reason: (getattr(maker, attr, None), settings[attr])
+                for reason, attr in LOOSE_MINIMUMS.items()
+                if settings[attr] != getattr(maker, attr, None)
+            }
+            key = tuple(settings.values())
+            # Only the floors changed: the same counters would fail again
+            if key in seen or not any(reason in changes for reason in reasons):
+                continue
+            seen.add(key)
+            loose = copy.copy(maker)
+            for attr, value in settings.items():
+                setattr(loose, attr, value)
+            yield loose, changes
+
+
+def loosened_text(changes) -> str:
+    """'Value gain 1 -> off, RAP gain off -> 0.1%': what a counter's profit was lowered by."""
+    return ", ".join(
+        f"{reason_text(reason).replace(' (below min)', '')} "
+        f"{gain_text(before)} -> {gain_text(after)}"
+        for reason, (before, after) in changes.items()
+    )
+
+
 def failed_rows(failed) -> list:
     """(setting, failed, only) for every setting, the most useful first."""
     stats = failed_stats(failed)
@@ -499,6 +617,7 @@ class TradePicker:
             self.avoided[reuse] += 1
             return
         rank = (
+            -trade.get("wanted_items", 0),
             -trade.get("projected_given", 0),
             trade["changes"],
             self.key(trade) if self.key else 0,
@@ -601,7 +720,8 @@ class TradeMaker:
         self.outbound_variety = self.config.filter_generated.get("Outbound_Variety")
 
         self.max_robux = trading["MaxRobux"]
-        self.robux_divide = trading["RobuxDividePercentage"]
+        # Robux added = (their RAP - your RAP) / this
+        self.robux_divider = trading.get("Robux_Divider") or 4
         self.trade_robux = trading["TradeRobux"]
 
         self.min_value_of_trade = trading["MinimumValueOfTrade"]
@@ -693,6 +813,9 @@ class TradeMaker:
         avoid=None,
         about="",
         select_by=None,
+        wanted=None,
+        give=None,
+        chance=None,
     ):
         """
         Algorithm responsible for generating combinations and validating them..
@@ -705,12 +828,21 @@ class TradeMaker:
         counters this trader already got.
         about: who the trade is for, in the "no trade passed" message. Counters
         don't log it (the inbound handler explains the decline instead).
+        wanted: keys of their items of which every trade must include at least
+        one ([Mass Sender] Always Receive). None = any of their items.
+        give: keys of our items of which every trade must include at least one
+        ([Mass Sender] Always Send). None = any of our items.
         select_by: a Pick Trade By that overrides the config's (and a counter's
         random pick) and decides before everything else, e.g.
         "closest_score_based_on_rap"
         to retry a trade the trader's ratio filter refused.
+        chance(trade): its accept chance ([Trade Partners]). Each passing
+        trade gets accept_chance and likely_profit (chance x our profit)
+        for Pick Trade By highest_likely_profit / highest_accept_chance.
         """
         self.last_failed = {}
+        wanted = set(wanted) if wanted is not None else None
+        give = set(give) if give is not None else None
 
         def signature(trade):
             return trade_signature(
@@ -845,6 +977,8 @@ class TradeMaker:
             for their_side in self.generate_combinations(
                 their_keys, self.min_items_their, self.max_items_their
             ):
+                if wanted is not None and wanted.isdisjoint(their_side):
+                    continue  # has none of the items we're after
                 totals = get_total_values(their_side, their_item_totals)
                 yield (
                     their_side,
@@ -967,7 +1101,7 @@ class TradeMaker:
                             side = tuple(
                                 sorted((keys[i] for i in core + filler), key=position.__getitem__)
                             )
-                            if not side:
+                            if not side or (wanted is not None and wanted.isdisjoint(side)):
                                 continue
                             counted[0] += 1
                             yield (
@@ -1055,6 +1189,8 @@ class TradeMaker:
                         + failed_text(stats())
                     )
                 break
+            if give is not None and give.isdisjoint(self_side):
+                continue  # has none of the items we must send
             self_side_item_ids = {self_inventory[key]["item_id"] for key in self_side}
             self_mask = side_mask(self_side, self_inventory)
             (
@@ -1130,7 +1266,7 @@ class TradeMaker:
 
                     # Calculate the robux
                     calc_robux = math.floor(
-                        min((their_rap - self_rap) / 4, robux_limit)
+                        min((their_rap - self_rap) / self.robux_divider, robux_limit)
                     )
 
                     if calc_robux > 0 and self.trade_robux:
@@ -1188,7 +1324,7 @@ class TradeMaker:
                         # Downgrade: you get more items than you give
                         downgrade = num_items_their > num_items_self
 
-                        picker.add(
+                        trade = (
                             {
                                 # NOTE: total = Sum of trade
                                 "self_side": self_side,
@@ -1213,12 +1349,19 @@ class TradeMaker:
                                 "rap_close_score": rap_close_percentage,
                                 "overall_close_score": overall_close_percentage,
                                 "demand": demand,
+                                "self_demand": self_demand,
+                                "their_demand": their_demand,
                                 "upgrade": upgrade,
                                 "downgrade": downgrade,
                                 "num_items_self": num_items_self,
                                 "num_items_their": num_items_their,
                                 "self_overall_value": self_overall_value,
                                 "their_overall_value": their_overall_value,
+                                "wanted_items": (
+                                    len(wanted.intersection(their_side))
+                                    if wanted
+                                    else 0
+                                ),
                                 "projected_given": (
                                     len(self_projected.intersection(self_side))
                                     if self_projected
@@ -1236,6 +1379,10 @@ class TradeMaker:
                                 ),
                             }
                         )
+                        if chance is not None:
+                            trade["accept_chance"] = chance(trade)
+                            trade["likely_profit"] = trade["accept_chance"] * our_profit(trade)
+                        picker.add(trade)
 
                         if (
                             self.max_valid_trades
@@ -1252,7 +1399,7 @@ class TradeMaker:
                             only_reasons[reason[0]] += 1
             else:
                 # Combinations outside the gain range were never made
-                if in_range_only:
+                if in_range_only and wanted is None:
                     not_made += all_their_count - counted[0]
                 if in_range_only and not counted[0]:
                     empty_ranges[range_gain] += 1
@@ -1263,6 +1410,7 @@ class TradeMaker:
         if not tried:
             self.last_failed["why_none"] = self.why_no_trades(
                 self_keys, their_keys, self_inventory, their_inventory, empty_ranges,
+                wanted,
             )
 
         log(
@@ -1274,6 +1422,7 @@ class TradeMaker:
 
     def why_no_trades(
         self, self_keys, their_keys, self_inventory, their_inventory, empty_ranges=None,
+        wanted=None,
     ):
         """Why there were no trades to try at all, in words."""
         def items(n):
@@ -1289,6 +1438,8 @@ class TradeMaker:
                 f"You have {items(len(self_keys))}, but Min Items Yours is "
                 f"{self.min_items_self}."
             )
+        if wanted is not None and not wanted.intersection(their_keys):
+            return "None of their items are ones you're after."
         if len(self_keys) == 1 and len(their_keys) == 1:
             return "Both sides have 1 usable item, and 1-for-1 trades aren't made."
         mine = {self_inventory[k]["item_id"] for k in self_keys}
@@ -1304,7 +1455,8 @@ class TradeMaker:
             }.get(gain, (None, None))
             name = reason_text(gain).replace(" (below min)", "")
             text = (
-                f"None of their item combinations fit your {name} range "
+                f"None of their item combinations"
+                f"{' with an item you are after' if wanted is not None else ''} fit your {name} range "
                 f"(min {gain_text(low)}, max {gain_text(high)}) for any of your sides."
             )
             return text

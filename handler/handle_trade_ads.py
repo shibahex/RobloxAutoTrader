@@ -21,6 +21,7 @@ from handler.exceptions_types import (
 from handler.handle_logs import log
 
 CREATE_AD_URL = "https://api.rolimons.com/tradeads/v1/createad"
+RECENT_ADS_URL = "https://api.rolimons.com/tradeads/v1/getrecentads"
 COOKIE_NAME = "_RoliVerification"
 REQUEST_TAGS = (
     "any",
@@ -143,6 +144,44 @@ def post_trade_ad(rolimons_cookie: str, ad: dict, session=requests) -> None:
     if data.get("code") in COOKIE_ERROR_CODES:
         raise RolimonsCookieInvalid(message)
     raise TradeAdRejected(message)
+
+
+def recent_ads(session=requests) -> list:
+    """
+    The latest Rolimons trade ads, newest first. Each ad is
+    [ad id, posted at, user id, username, offer, request].
+    Raises RolimonsError or NetworkError.
+    """
+    try:
+        response = session.get(RECENT_ADS_URL, timeout=15)
+    except requests.RequestException as e:
+        raise NetworkError(RECENT_ADS_URL, e) from e
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise RolimonsError(
+            f"Recent trade ads answered {response.status_code} without JSON"
+        ) from e
+    if not isinstance(data, dict) or not data.get("success"):
+        raise RolimonsError(
+            f"Recent trade ads failed: {(data or {}).get('message') or response.status_code}"
+        )
+    ads = [
+        ad
+        for ad in data.get("trade_ads") or []
+        if isinstance(ad, list) and len(ad) > 2 and str(ad[2]).isdigit()
+    ]
+    ads.sort(key=lambda ad: ad[1] if isinstance(ad[1], (int, float)) else 0, reverse=True)
+    return ads
+
+
+def recent_ad_traders(session=requests) -> list[int]:
+    """
+    User ids of the people who posted the latest Rolimons trade ads, newest
+    first, each once ([Finding Traders] Scrape Rolimon Ads).
+    Raises RolimonsError or NetworkError.
+    """
+    return list(dict.fromkeys(int(ad[2]) for ad in recent_ads(session)))
 
 
 class TradeAdPoster:

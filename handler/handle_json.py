@@ -38,11 +38,15 @@ class JsonHandler:
     # filename -> ((mtime_ns, size), data): shared read-only snapshots
     _snapshots: dict = {}
     _snapshots_lock = threading.Lock()
+    # filename -> lock, shared by every handler of that file (accounts trade at
+    # the same time, each with its own handler of cookies.json)
+    _file_locks: dict = {}
 
     def __init__(self, filename):
         self.filename = filename
         # RLock so read_data can call write_data while holding it
-        self.lock = threading.RLock()
+        with JsonHandler._snapshots_lock:
+            self.lock = JsonHandler._file_locks.setdefault(filename, threading.RLock())
         self.cli = handle_cli.Terminal()
         if self.filename == "cookies.json" and not os.path.exists(self.filename):
             initial_data = {"roblox_accounts": []}
@@ -150,14 +154,15 @@ class JsonHandler:
         Pauses an account: it won't send trades until the time is up.
         reason says why (shown in the console), hours how long (default 6).
         """
-        data = self.read_data()
-        for account in data["roblox_accounts"]:
-            if account.get("cookie") == cookie:
-                account["ratelimit_timestamp"] = datetime.now().isoformat()
-                account["ratelimit_reason"] = reason
-                account["ratelimit_hours"] = hours or PAUSE_HOURS
-                self.write_data(data)
-                return True
+        with self.lock:  # so another account's write can't undo this one
+            data = self.read_data()
+            for account in data["roblox_accounts"]:
+                if account.get("cookie") == cookie:
+                    account["ratelimit_timestamp"] = datetime.now().isoformat()
+                    account["ratelimit_reason"] = reason
+                    account["ratelimit_hours"] = hours or PAUSE_HOURS
+                    self.write_data(data)
+                    return True
 
     def return_name_from_id(self, user_id):
         data = self.read_data()
@@ -229,14 +234,15 @@ class JsonHandler:
         return "\n".join(lines)
 
     def update_last_completed(self, cookie, last_completed: int or str) -> None:
-        data = self.read_data()
-        for account in data["roblox_accounts"]:
-            if (
-                account.get("cookie") == cookie
-                and account.get("last_completed") != last_completed
-            ):
-                account["last_completed"] = last_completed
-                self.write_data(data)
+        with self.lock:
+            data = self.read_data()
+            for account in data["roblox_accounts"]:
+                if (
+                    account.get("cookie") == cookie
+                    and account.get("last_completed") != last_completed
+                ):
+                    account["last_completed"] = last_completed
+                    self.write_data(data)
                 return True
 
     def get_last_completed(self, cookie) -> str or None:
@@ -247,10 +253,17 @@ class JsonHandler:
 
     def check_ratelimit_cookie(self, cookie) -> bool:
         """True while the account is paused (trade limit, no items...)."""
+        return self.pause_of(cookie) is not None
+
+    def pause_of(self, cookie) -> tuple[datetime, str] | None:
+        """(until when, why) while the account is paused, else None."""
         for account in self.read_data()["roblox_accounts"]:
             if account.get("cookie") == cookie:
-                return pause_until(account) is not None
-        return False
+                until = pause_until(account)
+                if until is None:
+                    return None
+                return until, account.get("ratelimit_reason") or TRADE_LIMIT
+        return None
 
     def add_cookie(self, cookie, username, user_id, auth) -> None:
         data = self.read_data()

@@ -117,6 +117,14 @@ class RatioTooLow(TradeRejected):
 class UserCannotTrade(TradeRejected):
     """The other user has trading off, or can't trade with this account."""
 
+    @property
+    def ours(self) -> bool:
+        """
+        Roblox says it's this account that can't trade (no Premium, trade
+        hold), not the other user: its error's field is "sender".
+        """
+        return "sender" in error_fields(self.response)
+
 
 class AuthError(RobloxAPIError):
     """Authentication failed and retrying with a new CSRF token didn't help."""
@@ -196,6 +204,24 @@ class ConfigError(TradebotError, ValueError):
 
 class NoItemsToScan(ConfigError):
     """The scan filters in config match no items."""
+
+
+def error_fields(response) -> set:
+    """
+    The "field" of each error in a Roblox error body, e.g. {"sender"} for
+    {"errors": [{"code": 7, "message": "The user cannot trade...", "field": "sender"}]}.
+    """
+    try:
+        errors = response.json().get("errors")
+    except (ValueError, AttributeError):
+        return set()
+    if not isinstance(errors, list):
+        return set()
+    return {
+        str(err["field"]).lower()
+        for err in errors
+        if isinstance(err, dict) and err.get("field")
+    }
 
 
 def parse_roblox_errors(response) -> list[tuple]:

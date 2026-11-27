@@ -26,7 +26,7 @@ def trade_signature(self_item_ids, their_item_ids, self_robux=0) -> str:
 
 class CounterHistory:
     """
-    {trader id: {"counters": [[sent at, signature]],
+    {trader id: {"counters": [[sent at, signature(, "loose")]],
                  "replies": [[trade id, seconds after our last counter]]}}
     path None = kept in memory only (tests).
     """
@@ -73,13 +73,19 @@ class CounterHistory:
             record["replies"] = []
         return record
 
-    def record_counter(self, trader, signature):
-        self._trader(trader)["counters"].append([self.clock(), signature])
+    def record_counter(self, trader, signature, loose=False):
+        """loose: sent with lower profit ([Inbounds] Lower Profit If No Counter)."""
+        entry = [self.clock(), signature] + (["loose"] if loose else [])
+        self._trader(trader)["counters"].append(entry)
         self._save()
 
     def sent(self, trader) -> set:
         """Signatures of the counters already sent to this trader."""
-        return {signature for _, signature in self._trader(trader)["counters"]}
+        return {c[1] for c in self._trader(trader)["counters"]}
+
+    def loose(self, trader) -> set:
+        """Signatures of the counters sent to this trader with lower profit."""
+        return {c[1] for c in self._trader(trader)["counters"] if len(c) > 2}
 
     def counters(self, trader) -> int:
         return len(self._trader(trader)["counters"])

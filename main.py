@@ -7,7 +7,8 @@ from rolimons_api import RolimonAPI
 from roblox_api import RobloxAPI
 from trade_algorithm import trade_lines
 import threading
-from handler.handle_json import JsonHandler
+from datetime import datetime
+from handler.handle_json import JsonHandler, clock
 from account_manager import AccountManager
 import config_manager
 from handler.account_settings import HandleConfigs
@@ -16,7 +17,21 @@ from handler.handle_logs import log
 from handler.handle_cli import Terminal
 from handler.handle_discord import DiscordHandler
 from handler import exceptions_types
-from handler.handle_trade_ads import TradeAdPoster
+from handler.handle_trade_ads import TradeAdPoster, recent_ads
+from handler.trade_partners import (
+    AdMemory,
+    Claims,
+    Handoff,
+    RolimonsProfiles,
+    ad_match,
+    ad_pick,
+    fetch_presence,
+    online_first,
+    profile_skip_reason,
+    profile_traits,
+    trade_score,
+)
+from handler.handle_config import ConfigHandler, item_number
 from handler.rolimons_login import rolimons_login
 from version import full_version
 from handler import update_check
@@ -33,22 +48,52 @@ from handler import update_check
 
 # Traders waiting with their inventory loaded; owner scans pause above this
 MAX_QUEUED_TRADERS = 20
+# How often Rolimons' recent trade ads are read for new traders
+AD_SCRAPE_SECONDS = 60
+# Traders handed over from another account, queued at a time
+HANDOFF_BATCH = 20
+# [Mass Sender] Only Mass Send: how long an account waits once it's done
+MASS_DONE_PAUSE_HOURS = 1
+# [Trade Partners] Compare Traders: a waiting trade older than this is dropped
+COMPARE_MAX_SECONDS = 1800
+# A paused account checks again this often (the pause can be cleared by hand)
+PAUSE_CHECK_SECONDS = 600
+# An account whose round couldn't start (inventory or Premium check failed)
+# tries again after this long
+RETRY_ROUND_SECONDS = 60
+# Pause reasons for an account that can't trade at all: it can't accept,
+# counter or decline inbounds either, so their passes are skipped
+NO_PREMIUM = "doesn't have Premium"
+CANT_TRADE = "can't trade (Roblox says so)"
+CANT_TRADE_PAUSES = (NO_PREMIUM, CANT_TRADE)
+
+def partner_settings(account) -> dict:
+    """[Trade Partners] settings of an account (the defaults if it has none)."""
+    return (
+        getattr(getattr(account, "config", None), "trade_partners", None)
+        or ConfigHandler.TRADE_PARTNERS_DEFAULTS
+    )
+
 
 class Doggo:
     def __init__(self):
         """
         Store all the variables that will be used across doggo class
         """
-        self.user_queue = {}
+        # Each trade ad poster's latest ad ([Trade Partners])
+        self.ad_memory = AdMemory()
+        # Traders one account couldn't trade with, for the others to try
+        self.handoff = Handoff()
+        # Which account is busy with which trader (the accounts trade at once)
+        self.claims = Claims()
         self.cli = Terminal()
         self.json = JsonHandler(filename="cookies.json")
         self.rolimons = RolimonAPI()
+        # [Trade Partners] Check Rolimons Profile: shared by every account
+        self.profiles = RolimonsProfiles(self.rolimons.rolimon_parser)
 
         self.account_configs = HandleConfigs()
         self.discord_webhook = DiscordHandler()
-
-        # Define a stop event that will be shared between threads
-        self.stop_event = threading.Event()
 
         # Accounts turned off this session (expired cookie, etc.), by id()
         self.disabled_accounts = set()
@@ -183,11 +228,11 @@ class Doggo:
         """
         This Should be ran in a thread and can be called to stop at any time.
         It uses the roblox account to scrape Roblox Owner API and checks if they arent in the cache
-        It also checks if you can trade  with them and adds them into self.user_queue
+        It also checks if you can trade  with them and adds them into the account's user_queue
         """
         def wait_for_room() -> bool:
             """Waits while the queue is full. False = the bot is stopping."""
-            while len(self.user_queue) > MAX_QUEUED_TRADERS:
+            while len(roblox_account.user_queue) > MAX_QUEUED_TRADERS:
                 if stop_event.wait(5):
                     return False
             return not stop_event.is_set()
@@ -196,32 +241,43 @@ class Doggo:
             if not wait_for_room():
                 return
 
-            try:
-                random_item = self.rolimons.return_item_to_scan(
-                    skip=roblox_account.owner_pages().done_items(),
+            # Traders another account couldn't trade with come first
+            handed = self.handoff.take(
+                roblox_account.account_id,
+                everyone=self.active_account_ids(),
+                skip=roblox_account.all_cached_traders
+                | self.claims.held_by_others(roblox_account.account_id),
+                limit=HANDOFF_BATCH,
+            )
+            owners, source = list(handed), "handoff"
+            if owners:
+                log(
+                    f"[PARTNERS] {roblox_account.username}: trying {len(owners)} trader(s) "
+                    "another account couldn't trade with"
                 )
-            except exceptions_types.NoItemsToScan as e:
-                log(f"[OWNERS] {e}", severityNum=3)
-                time.sleep(60)
-                continue
-            except exceptions_types.RolimonsError as e:
-                log(f"[ROLIMONS] Waiting for Rolimons data: {e}", severityNum=2)
-                time.sleep(30)
-                continue
+            if not owners and roblox_account.config.scan_items.get("Scrape_Rolimon_Ads") is True:
+                owners = self.ad_traders(roblox_account)
+                source = "ads"
+                if not owners:
+                    # Nobody new posted an ad: wait for more
+                    if stop_event.wait(AD_SCRAPE_SECONDS):
+                        return
+                    continue
+            elif not owners:
+                owners = self.owners_to_scan(roblox_account)
+                if owners is None:
+                    continue
+                if owners is False:
+                    return
+                source = roblox_account.scan_source
 
-            owners = []
-            try:
-                active_traders_response = roblox_account.get_active_traders(
-                    random_item, owners
-                )
-            except exceptions_types.CookieInvalid as e:
-                self.disable_account(roblox_account, e)
-                return
-            if active_traders_response is None:
-                continue
-
-            if roblox_account.config.debug["show_scanning_users"]:
-                log(f"[OWNERS] Found {len(owners)} new owners: {owners}")
+            partners = partner_settings(roblox_account)
+            if source != "ads":
+                self.remember_ads(partners)
+            online = {}
+            if partners["Prefer_Online"]:
+                online = fetch_presence(roblox_account.request_handler, owners)
+                owners = online_first(owners, online)
 
             for owner in owners:
                 # A page can hold many owners: load their inventories only as
@@ -232,39 +288,199 @@ class Doggo:
                     if roblox_account.config.debug["show_scanning_users"]:
                         log("[OWNERS] Already traded with this player, skipping", dontPrint=True)
                     continue
+                # Another account is busy with them (it hands them over if it
+                # can't trade with them)
+                if not self.claims.claim(owner, roblox_account.account_id):
+                    continue
 
                 roblox_account.all_cached_traders.add(owner)
+                queued = None
                 try:
-                    if not roblox_account.check_can_trade(owner):
-                        continue
-                    if roblox_account.config.debug["show_scanning_users"]:
-                        log(f"[OWNERS] {owner} has trades on, checking their inventory", dontPrint=True)
-
-                    inventory = roblox_account.fetch_inventory(owner)
-                except exceptions_types.CookieInvalid as e:
-                    self.disable_account(roblox_account, e)
-                    return
-                except exceptions_types.InventoryUnavailable as e:
-                    log(f"Skipping {owner}: {e.cause}", dontPrint=True)
-                    continue
-                except exceptions_types.TradebotError as e:
-                    log(f"[OWNERS] Skipping {owner}: {e}", severityNum=2, dontPrint=True)
-                    continue
+                    # Handed over: where they were found in the first place
+                    found = (handed.get(owner) or {}).get("source") or source
+                    queued = self.load_trader(
+                        roblox_account, owner, found, partners, online.get(int(owner)), stop_event
+                    )
                 finally:
-                    time.sleep(0.15)
-
-                if not inventory:
-                    log(f"[OWNERS] {owner} has no tradeable items, skipping", dontPrint=True)
-                    continue
-
-                if roblox_account.config.debug["show_scanning_users"]:
-                    log(f"[OWNERS] Loaded {owner}'s inventory", dontPrint=True)
-
-                # The round may have ended while we were fetching; this inventory
-                # was screened for this account, so don't hand it to the next one
-                if stop_event.is_set():
+                    if not queued:
+                        self.claims.release(owner, roblox_account.account_id)
+                if queued is None:
                     return
-                self.user_queue[owner] = inventory
+
+    def load_trader(self, roblox_account, owner, source, partners, online, stop_event):
+        """
+        Loads a trader's inventory and queues them for this account if they
+        pass. Returns True if queued, False if skipped, None if the scan has
+        to stop (the round ended or the account was disabled).
+        """
+        try:
+            if not roblox_account.check_can_trade(owner):
+                self.screen_out(owner)
+                return False
+            if roblox_account.config.debug["show_scanning_users"]:
+                log(f"[OWNERS] {owner} has trades on, checking their inventory", dontPrint=True)
+
+            inventory = roblox_account.fetch_inventory(
+                owner,
+                max_worth=roblox_account.config.filter_users.get("Maximum_Total_Value"),
+                max_on_hold=partners["Max_Items_On_Hold"],
+                reuse=True,
+            )
+        except exceptions_types.CookieInvalid as e:
+            self.disable_account(roblox_account, e)
+            return None
+        except exceptions_types.InventoryUnavailable as e:
+            log(f"Skipping {owner}: {e.cause}", dontPrint=True)
+            self.screen_out(owner)
+            return False
+        except exceptions_types.TradebotError as e:
+            log(f"[OWNERS] Skipping {owner}: {e}", severityNum=2, dontPrint=True)
+            return False
+        finally:
+            time.sleep(0.15)
+
+        if not inventory:
+            log(f"[OWNERS] {owner} has no tradeable items, skipping", dontPrint=True)
+            self.screen_out(owner)
+            return False
+
+        if roblox_account.config.debug["show_scanning_users"]:
+            log(f"[OWNERS] Loaded {owner}'s inventory", dontPrint=True)
+
+        # The round may have ended while we were fetching; this inventory
+        # was screened for this account, so don't queue it for the next round
+        if stop_event.is_set():
+            return None
+        # Looked up last, so only traders who passed everything else
+        # cost a Rolimons request
+        profile = None
+        if partners["Check_Rolimons_Profile"]:
+            profile = self.profiles.get(owner, partners)
+            why = profile_skip_reason(profile, partners, posting_ads=source == "ads")
+            if why:
+                log(f"[PARTNERS] Skipping {owner}: {why}", dontPrint=True)
+                return False
+        roblox_account.trader_info[owner] = {
+            "source": source,
+            "online": online,
+            "ad": self.ad_memory.get(owner, partners["Remember_Trade_Ads_Hours"])
+            or (self.ad_memory.get(owner, 1) if source == "ads" else None),
+            "profile": profile,
+        }
+        roblox_account.user_queue[owner] = inventory
+        return True
+
+    def owners_to_scan(self, roblox_account):
+        """
+        Recent owners of the next item to scan ([Finding Traders]).
+        None = nothing this time (try again), False = the account was disabled.
+        """
+        try:
+            partners = getattr(roblox_account, "partners", None)
+            learn = {}
+            if partners is not None and partner_settings(roblox_account)["Learn_Items"]:
+                # [Trade Partners] Learn Items: owners of items that led to
+                # accepted trades are scanned more often
+                learn["weight"] = partners.item_weight
+            random_item = self.rolimons.return_item_to_scan(
+                skip=roblox_account.owner_pages().done_items(),
+                **learn,
+            )
+        except exceptions_types.NoItemsToScan as e:
+            log(f"[OWNERS] {e}", severityNum=3)
+            time.sleep(60)
+            return None
+        except exceptions_types.RolimonsError as e:
+            log(f"[ROLIMONS] Waiting for Rolimons data: {e}", severityNum=2)
+            time.sleep(30)
+            return None
+
+        roblox_account.scan_source = f"owners:{random_item.get('item_id')}"
+        owners = []
+        try:
+            active_traders_response = roblox_account.get_active_traders(
+                random_item, owners
+            )
+        except exceptions_types.CookieInvalid as e:
+            self.disable_account(roblox_account, e)
+            return False
+        if active_traders_response is None:
+            return None
+
+        if roblox_account.config.debug["show_scanning_users"]:
+            log(f"[OWNERS] Found {len(owners)} new owners: {owners}")
+        return owners
+
+    def traded_elsewhere(self, account) -> set:
+        """
+        Players our other accounts traded with recently: their recent trades
+        and [Trade Partners] cooldowns. They're skipped, so one player doesn't
+        get a trade from every account.
+        """
+        taken = set()
+        for other in getattr(self, "roblox_accounts", ()):
+            if other is account:
+                continue
+            taken |= getattr(other, "recent_traders", set())
+            partners = getattr(other, "partners", None)
+            if partners is not None:
+                taken |= partners.on_cooldown()
+        return taken
+
+    def active_account_ids(self) -> list:
+        return [
+            a.account_id for a in getattr(self, "roblox_accounts", ()) if not self.is_disabled(a)
+        ]
+
+    def screen_out(self, player):
+        """
+        A player who can't get a trade (trades off, nothing to trade): no
+        other account would do better, so they're not handed over.
+        """
+        self.handoff.drop(player)
+
+    def hand_off_leftovers(self, account, waiting):
+        """Traders the round ended before trying: any account can have them now."""
+        for trader in list(account.user_queue):
+            self.handoff.add(trader, account.trader_info.get(trader))
+            self.claims.release(trader, account.account_id)
+        for prepared in waiting:
+            trade = prepared["trade"]
+            self.handoff.add(
+                prepared["trader"], {"source": trade.get("source"), "online": trade.get("online")}
+            )
+            self.claims.release(prepared["trader"], account.account_id)
+
+    def ad_traders(self, roblox_account) -> list:
+        """
+        [Finding Traders] Scrape Rolimon Ads: people who just posted a Rolimons
+        trade ad (they're trading right now), minus ones already tried.
+        """
+        try:
+            ads = recent_ads()
+        except exceptions_types.TradebotError as e:
+            log(f"[OWNERS] Couldn't read Rolimons trade ads: {e}", severityNum=2)
+            return []
+        traders = list(dict.fromkeys(int(ad[2]) for ad in ads))
+        self.ad_memory.update(ads)
+        new = [t for t in traders if t not in roblox_account.all_cached_traders]
+        if roblox_account.config.debug["show_scanning_users"]:
+            log(f"[OWNERS] {len(new)} new traders from Rolimons trade ads: {new}")
+        return new
+
+    def remember_ads(self, partners):
+        """
+        [Trade Partners] Remember Trade Ads Hours: reads the recent trade ads
+        feed (at most once a minute, one call for everyone) so any trader's
+        latest ad can be checked, however they were found.
+        """
+        if not partners["Remember_Trade_Ads_Hours"] or not self.ad_memory.due(AD_SCRAPE_SECONDS):
+            return
+        try:
+            self.ad_memory.update(recent_ads())
+        except exceptions_types.TradebotError as e:
+            self.ad_memory.read_at = time.time()  # don't retry every trader
+            log(f"[PARTNERS] Couldn't read Rolimons trade ads: {e}", dontPrint=True)
 
     def merge_lists(self, list1, list2):
         # Use set to merge and remove duplicates
@@ -339,11 +555,20 @@ class Doggo:
         """
         One pass over an account's inbound trades: accept those that pass the
         config (if Accept Valid Trades is on), counter the rest (if Counter
-        Trades is on). Does nothing in dont_send_trade test mode.
+        Trades is on). Does nothing in dont_send_trade test mode, or while the
+        account is paused because it can't trade (no Premium).
         """
         accept = account.config.inbounds["Accept_Valid_Trades"]
         counter = account.config.inbounds["CounterTrades"]
         if account.config.debug["dont_send_trade"] or not (accept or counter):
+            return None
+        pause = self.json.pause_of(account.cookies[".ROBLOSECURITY"])
+        if pause and pause[1] in CANT_TRADE_PAUSES:
+            log(
+                f"[INBOUND] Skipping {account.username}'s inbounds, it {pause[1]} "
+                f"(until {clock(pause[0])})",
+                dontPrint=True,
+            )
             return None
         try:
             results = account.handle_inbounds(accept=accept, counter=counter)
@@ -448,13 +673,16 @@ class Doggo:
 
     def start_trader(self):
         """
-        Main Loop function that loops through all the accounts
-        then run the traders
+        Starts every account trading at the same time, each on its own thread
+        (account_thread), plus the shared threads. Returns once every account
+        is disabled.
         """
         roblox_accounts = self.load_roblox_accounts()
         if not roblox_accounts:
             self.open_account_manager_for_setup()
             return
+        # For traded_elsewhere
+        self.roblox_accounts = roblox_accounts
 
         self.start_thread(
             "Outbound checker", self.check_outbound_thread, roblox_accounts
@@ -464,44 +692,49 @@ class Doggo:
         self.start_trade_ads(roblox_accounts)
 
         time.sleep(1)
-        while True:
-            active_accounts = [a for a in roblox_accounts if not self.is_disabled(a)]
-            if not active_accounts:
-                input(
-                    "Every account is disabled (expired cookies?). Press enter to go back."
-                )
-                return
-
-            for current_account in active_accounts:
-                try:
-                    keep_going = self.run_account_round(current_account)
-                except exceptions_types.CookieInvalid as e:
-                    self.disable_account(current_account, e)
-                    keep_going = True
-                except exceptions_types.TradebotError as e:
-                    log(
-                        f"[TRADING] {current_account.username}'s round failed, moving to the next account: {e}",
-                        severityNum=2,
-                    )
-                    keep_going = True
-                except Exception as e:
-                    self.report_error(
-                        f"Unexpected error trading on {current_account.username}",
-                        e,
-                        True,
-                    )
-                    keep_going = True
-                finally:
-                    self.stop_event.set()  # Signal the queue thread to stop
-
-                if not keep_going:
-                    break
+        for account in roblox_accounts:
+            self.start_thread(f"Trading ({account.username})", self.account_thread, account)
+        while any(not self.is_disabled(a) for a in roblox_accounts):
             time.sleep(5)
+        input("Every account is disabled (expired cookies?). Press enter to go back.")
+
+    def account_thread(self, account):
+        """
+        Trades on one account, round after round, at the same time as the
+        other accounts (they don't take turns: a turn left the others idle and
+        their traders waiting). Waits out the account's pauses (trade limit,
+        no items...). Ends when the account is disabled.
+        """
+        cookie = account.cookies[".ROBLOSECURITY"]
+        told = None
+        while not self.is_disabled(account):
+            pause = None if account.config.debug["ignore_limit"] else self.json.pause_of(cookie)
+            if pause:
+                until, why = pause
+                if until != told:
+                    told = until
+                    log(f"[TRADING] {account.username} is paused ({why}) until {clock(until)}")
+                wait = (until - datetime.now()).total_seconds()
+                time.sleep(min(max(wait, 1), PAUSE_CHECK_SECONDS))
+                continue
+            try:
+                started = self.run_account_round(account)
+            except exceptions_types.CookieInvalid as e:
+                self.disable_account(account, e)
+                return
+            except exceptions_types.TradebotError as e:
+                log(
+                    f"[TRADING] {account.username}'s round failed, starting another soon: {e}",
+                    severityNum=2,
+                )
+                started = False
+            if not started:
+                time.sleep(RETRY_ROUND_SECONDS)
 
     def run_account_round(self, current_account) -> bool:
         """
-        One trading round for an account. Returns False when every account is
-        trade-limited and the loop should start over after waiting.
+        One trading round for an account. Returns False if it couldn't start
+        (account_thread waits a bit before the next one).
         """
         if time.time() - current_account.last_generated_csrf_timer >= 900:
             log("[REQUESTS] Refreshing CSRF token", dontPrint=True)
@@ -510,23 +743,6 @@ class Doggo:
 
         current_account.last_sent_trade = time.time()
 
-        if not current_account.config.debug["ignore_limit"]:
-            if self.json.is_all_ratelimited():
-                log(
-                    "[TRADING] Every account is paused, checking again in 20 minutes:\n"
-                    + self.json.paused_text()
-                )
-                time.sleep(20 * 60)
-                return False
-
-            if self.json.check_ratelimit_cookie(
-                current_account.cookies[".ROBLOSECURITY"]
-            ):
-                log(
-                    f"[TRADING] {current_account.username} is paused, moving to the next account"
-                )
-                return True
-
         try:
             current_account.refresh_self_inventory()
         except exceptions_types.InventoryUnavailable as e:
@@ -534,15 +750,13 @@ class Doggo:
                 f"[TRADING] Couldn't load {current_account.username}'s inventory, skipping this round: {e.cause}",
                 severityNum=2,
             )
-            time.sleep(5)
-            return True
+            return False
 
         if not current_account.account_inventory:
             log(f"[TRADING] {current_account.username} has no items it can trade, pausing it for an hour")
             self.json.add_ratelimit_timestamp(
                 current_account.cookies[".ROBLOSECURITY"], "had no items it can trade", hours=1
             )
-            time.sleep(5)
             return True
 
         try:
@@ -554,49 +768,105 @@ class Doggo:
                 f"[TRADING] Couldn't check Premium for {current_account.username}, skipping this round: {e}",
                 severityNum=2,
             )
-            time.sleep(5)
-            return True
+            return False
 
         if not is_premium:
             log(f"[TRADING] {current_account.username} doesn't have Premium, so it can't trade. Pausing it for an hour")
             self.json.add_ratelimit_timestamp(
-                current_account.cookies[".ROBLOSECURITY"], "doesn't have Premium", hours=1
+                current_account.cookies[".ROBLOSECURITY"], NO_PREMIUM, hours=1
             )
-            time.sleep(5)
             return True
 
         current_account.get_recent_traders()
-        log("[TRADING] Loaded recent traders (they get skipped)")
+        current_account.all_cached_traders |= self.traded_elsewhere(current_account)
+        log(f"[TRADING] {current_account.username}: loaded recent traders (they get skipped)")
+        history = getattr(current_account, "partners", None)
+        summary = history.summary() if history is not None else ""
+        if summary:
+            log(f"[PARTNERS] {current_account.username}: {summary}")
+        traits = history.trait_summary() if history is not None else ""
+        if traits:
+            log(f"[PARTNERS] {current_account.username} accepts by Rolimons profile: {traits}")
+        curve = history.curve_summary() if history is not None else ""
+        if curve:
+            log(
+                f"[PARTNERS] {current_account.username} accepts by how the trade looked to "
+                f"them (their better of Rolimons value and RAP): {curve}"
+            )
+
+        # [Mass Sender] goes first, then normal trading
+        if current_account.config.mass_sender.get("Enabled"):
+            if self.mass_send(current_account) != "done":
+                return True
+            if current_account.config.mass_sender.get("Only_Mass_Send"):
+                # Nothing left to mass send: wait for owners to come up again
+                log(
+                    f"[MASS] {current_account.username} is done mass sending (Only Mass Send "
+                    f"is on), pausing it for {MASS_DONE_PAUSE_HOURS:g} hour(s)"
+                )
+                self.json.add_ratelimit_timestamp(
+                    current_account.cookies[".ROBLOSECURITY"],
+                    "finished mass sending (Only Mass Send)",
+                    hours=MASS_DONE_PAUSE_HOURS,
+                )
+                return True
         # TODO: add max days inactive in cfg and parse as arg
 
-        # Fresh stop signal per round so the last account's scanner can't keep running,
-        # and drop users that were screened for the previous account
-        self.stop_event = threading.Event()
-        self.user_queue.clear()
+        # Fresh stop signal per round so the last round's scanner can't keep
+        # running, and an empty queue (what's left is handed over below)
+        stop = threading.Event()
+        current_account.user_queue.clear()
+        current_account.trader_info.clear()
         self.start_thread(
             f"Queue traders ({current_account.username})",
             self.queue_traders,
             current_account,
-            self.stop_event,
-            stop_event=self.stop_event,
+            stop,
+            stop_event=stop,
         )
 
-        log("[BOT] Everything is running, trading now")
-        self.process_trades_for_account(current_account)
-        log("[BOT] Stopping...")
+        log(f"[BOT] {current_account.username} is trading")
+        waiting = []
+        try:
+            self.process_trades_for_account(current_account, waiting)
+        finally:
+            stop.set()
+            self.hand_off_leftovers(current_account, waiting)
+        log(f"[BOT] {current_account.username}: round over, starting a new one", dontPrint=True)
         return True
 
-    def process_trades_for_account(self, account):
+    def process_trades_for_account(self, account, waiting=None):
         """
         Generates and Starts trading for the given account.
-        Returns when the account should hand over to the next one.
+        Returns when the account's round is over.
         CookieInvalid is raised to the caller.
+        waiting: [Trade Partners] Compare Traders' trades waiting to be
+        compared; the caller hands over whatever is left in it.
         """
         TradeDebugSent = 0
+        waiting = [] if waiting is None else waiting
+        compare = partner_settings(account)["Compare_Traders"]
+        max_seconds = account.config.filter_generated["Max_Seconds_Spent_on_One_User"]
         while True:
             # Check if user queue is empty
-            while not self.user_queue:
+            while not account.user_queue:
                 if self.is_disabled(account):
+                    return None
+                if waiting:
+                    # Nobody else to compare with right now: send the best
+                    result = self.send_best(account, waiting)
+                    if result == "stop":
+                        return False
+                    if result == "next_account":
+                        return None
+                    continue
+                # The scanner can go a long time without finding anyone:
+                # start a new round (fresh inventory and recent traders)
+                if time.time() - account.last_sent_trade > max_seconds:
+                    log(
+                        f"[TRADING] No traders found for {account.username} in {max_seconds:g} seconds, moving on"
+                    )
+                    account.last_sent_trade = time.time()
                     return None
                 time.sleep(10)
 
@@ -606,10 +876,7 @@ class Doggo:
                 return None
 
             # Using list() creates a copy of the keys
-            for trader in list(self.user_queue.keys()):
-                max_seconds = account.config.filter_generated[
-                    "Max_Seconds_Spent_on_One_User"
-                ]
+            for trader in list(account.user_queue.keys()):
                 time_spent = time.time() - account.last_sent_trade
                 if time_spent > max_seconds:
                     log(
@@ -621,19 +888,33 @@ class Doggo:
                     f"[TRADING] {account.username} has searched {time_spent:.0f}s for a trade", dontPrint=True)
 
                 log(f"[TRADING] Checking trader {trader}", dontPrint=True)
-                trader_inventory = self.user_queue.pop(trader, None)
+                trader_inventory = account.user_queue.pop(trader, None)
                 account_inventory = account.account_inventory
 
                 if not account_inventory:
                     log(f"[TRADING] {account.username} has no items it can trade")
+                    self.claims.release(trader, account.account_id)
                     return None
                 if not trader_inventory:
+                    self.claims.release(trader, account.account_id)
                     continue
 
                 try:
-                    result = self.trade_with(
-                        account, trader, account_inventory, trader_inventory
-                    )
+                    if compare <= 1:
+                        result = self.trade_with(
+                            account, trader, account_inventory, trader_inventory
+                        )
+                    else:
+                        result = self.prepare_trade(
+                            account, trader, account_inventory, trader_inventory
+                        )
+                        if not isinstance(result, str):
+                            waiting.append(result)
+                            result = (
+                                self.send_best(account, waiting)
+                                if len(waiting) >= compare
+                                else "waiting"
+                            )
                 except exceptions_types.CookieInvalid:
                     raise
                 except Exception as e:
@@ -643,6 +924,10 @@ class Doggo:
                     )
                     time.sleep(5)
                     continue
+                finally:
+                    # Done with them, unless their trade waits to be compared
+                    if all(w["trader"] != trader for w in waiting):
+                        self.claims.release(trader, account.account_id)
 
                 if result == "stop":
                     return False
@@ -656,38 +941,307 @@ class Doggo:
                         "[DEBUG] process account in trading inventory on hold returning", dontPrint=True)
                     return None
 
-    def trade_with(self, account, trader, account_inventory, trader_inventory) -> str:
+    def mass_send(self, account) -> str:
+        """
+        [Mass Sender]: sends a trade to every owner of the Always Receive
+        items, made with the Mass Sender's gains. Carries on where it stopped
+        (across rounds and restarts); an item whose owners all had a trade
+        waits Resend After Days. Returns "done", "stop" or "next_account".
+        """
+        settings = account.config.mass_sender
+        give = None
+        if settings["Always_Send"]:
+            give = {
+                key
+                for key, item in (account.account_inventory or {}).items()
+                if item_number(item["item_id"]) in settings["Always_Send"]
+            }
+            if not give:
+                log(
+                    f"[MASS] {account.username} has none of the Always Send items "
+                    "(or they're filtered out), skipping the Mass Sender",
+                    severityNum=2,
+                )
+                return "done"
+
+        memory = account.mass_owner_pages()
+        for target in settings["Always_Receive"]:
+            item = self.rolimons.item_data.get(f"1:{target}") or self.rolimons.item_data.get(
+                f"2:{target}"
+            )
+            if not item:
+                log(f"[MASS] {target} isn't on Rolimons, skipping it", severityNum=2)
+                continue
+            name = item.get("item_name") or target
+            if memory.start(item["original_asset_id"]) is None:
+                log(f"[MASS] Every owner of {name} already had a trade", dontPrint=True)
+                continue
+
+            log(f"[MASS] {account.username} is sending trades to owners of {name}")
+            sent = tried = 0
+            while memory.start(item["original_asset_id"]) is not None:
+                if self.is_disabled(account):
+                    return "next_account"
+                owners = []
+                if (
+                    account.get_active_traders(
+                        item, owners, every_owner=True, memory=memory
+                    )
+                    is None
+                ):
+                    break  # Roblox wouldn't list them: try again next round
+                for owner in owners:
+                    result = self.mass_trade_owner(account, owner, target, give)
+                    if result in ("stop", "next_account"):
+                        log(f"[MASS] {name}: sent {sent} trades so far, carrying on later")
+                        return result
+                    tried += result != "skipped"
+                    sent += result == "sent"
+            log(f"[MASS] {name}: done, sent {sent} trades to {tried} owners")
+        return "done"
+
+    def mass_trade_owner(self, account, owner, target, give) -> str:
+        """One [Mass Sender] trade to an owner of `target`. Returns like trade_with."""
+        if int(owner) in account.all_cached_traders:
+            return "skipped"
+        account.all_cached_traders.add(owner)
+        try:
+            if not account.check_can_trade(owner):
+                return "skipped"
+            inventory = account.fetch_inventory(owner)
+        except exceptions_types.CookieInvalid:
+            raise
+        except exceptions_types.InventoryUnavailable as e:
+            log(f"[MASS] Skipping {owner}: {e.cause}", dontPrint=True)
+            return "skipped"
+        except exceptions_types.TradebotError as e:
+            log(f"[MASS] Skipping {owner}: {e}", dontPrint=True)
+            return "skipped"
+        finally:
+            time.sleep(0.15)
+
+        wanted = {
+            key
+            for key, item in (inventory or {}).items()
+            if item_number(item["item_id"]) == target
+        }
+        if not wanted:
+            log(
+                f"[MASS] Skipping {owner}: their {target} doesn't pass your [Items] "
+                "filters (or they traded it away)",
+                dontPrint=True,
+            )
+            return "skipped"
+        if not account.account_inventory:
+            return "next_account"
+        return self.trade_with(
+            account,
+            owner,
+            account.account_inventory,
+            inventory,
+            mass={"wanted": wanted, "give": give},
+        )
+
+    def trade_with(
+        self, account, trader, account_inventory, trader_inventory, mass=None
+    ) -> str:
         """
         Generates and sends one trade. Returns what happened:
         "sent", "no_trade", "skipped", "next_account" or "stop".
+        mass: a [Mass Sender] trade, made with its gains:
+        {"wanted": their keys (at least one in the trade), "give": our keys
+        (at least one in the trade) or None}.
         """
-        log(f"[TRADING] Generating a trade for {account.username}", dontPrint=True)
-        generated_trade = account.trade_maker.generate_trade(
-            account_inventory,
-            trader_inventory,
-            offered=account.offered_item_counts(),
-            about=f"{account.username} -> {trader}: ",
+        prepared = self.prepare_trade(
+            account, trader, account_inventory, trader_inventory, mass
         )
+        if isinstance(prepared, str):
+            return prepared
+        return self.send_prepared(account, prepared)
+
+    def prepare_trade(
+        self, account, trader, account_inventory, trader_inventory, mass=None
+    ):
+        """
+        Generates the trade trade_with would send. Returns it with what's
+        needed to send it, or "no_trade" / "skipped".
+        """
+        maker = account.mass_maker if mass else account.trade_maker
+        wanted = mass["wanted"] if mass else None
+        give = mass.get("give") if mass else None
+        partners = partner_settings(account)
+        info = account.trader_info.pop(trader, None) or {}
+        # Another account may have traded with them since this round started
+        if int(trader) in self.traded_elsewhere(account):
+            log(
+                f"[PARTNERS] {account.username}: skipping {trader}, another account "
+                "traded with them recently",
+                dontPrint=True,
+            )
+            return "skipped"
+
+        # [Trade Partners] Match Ad Requests: give them an item their ad asks
+        # for, and the upgrade / downgrade it wants (if any trade passes)
+        ad = info.get("ad") if partners["Match_Ad_Requests"] and not mass else None
+        asked = pick = None
+        if ad:
+            asked = {
+                key for key, item in account_inventory.items() if item["item_id"] in ad["items"]
+            } or None
+            pick = ad_pick(ad["tags"])
+
+        # [Trade Partners] Use Wishlist: never ask for items on their Rolimons
+        # NFT list, and give them items on their wishlist (if a trade passes)
+        profile = info.get("profile")
+        traits = profile_traits(profile)
+        history = getattr(account, "partners", None)
+        # Every passing trade gets its accept chance (Pick Trade By
+        # highest_likely_profit / highest_accept_chance)
+        chance = (
+            history.trade_chance(
+                trader, "mass" if mass else info.get("source", "unknown"),
+                info.get("online"), traits, info.get("ad"),
+            )
+            if history is not None
+            else None
+        )
+        if profile and partners["Use_Wishlist"] and not mass:
+            if profile["nft"]:
+                trader_inventory = {
+                    key: item for key, item in trader_inventory.items()
+                    if item["item_id"] not in profile["nft"]
+                }
+            wished = {
+                key for key, item in account_inventory.items()
+                if item["item_id"] in profile["wishlist"]
+            }
+            if wished:
+                asked = (asked or set()) | wished
+
+        def generate(select_by=None, give=give, wanted=wanted):
+            return maker.generate_trade(
+                account_inventory,
+                trader_inventory,
+                offered=account.offered_item_counts(),
+                wanted=wanted,
+                about=f"{account.username} -> {trader}: ",
+                select_by=select_by,
+                give=give,
+                chance=chance,
+            )
+
+        log(f"[TRADING] Generating a trade for {account.username}", dontPrint=True)
+        generated_trade = None
+        if asked or pick:
+            generated_trade = generate(pick, give=asked or give)
+            if generated_trade:
+                log(f"[PARTNERS] {account.username} -> {trader}: gave them an item or trade they asked for", dontPrint=True)
+        if not generated_trade:
+            generated_trade = generate()
 
         if not generated_trade:
             log(f"[TRADING] No trade generated for {account.username}", dontPrint=True)
+            if not mass:
+                # Another account's items may make a trade with them
+                self.handoff.add(trader, info, tried_by=account.account_id)
             return "no_trade"
 
         if account.config.debug["trading_debug"]:
             log(f"Generated trade: {generated_trade} {account.username}", severityNum=5)
 
+        priority = bool(mass)
+        if not priority and history is not None and history.only_priority():
+            log(
+                f"[PARTNERS] {account.username}: the rest of today's trades are kept for "
+                "mass trades (Reserved Trades), skipping this one",
+                dontPrint=True,
+            )
+            return "skipped"
+        generated_trade["source"] = "mass" if mass else info.get("source", "unknown")
+        generated_trade["online"] = info.get("online")
+        # How it fits their trade ad is learned per trade, like the profile
+        generated_trade["traits"] = (
+            {**traits, "ad": ad_match(generated_trade, info["ad"])} if info.get("ad") else traits
+        )
+        generated_trade["priority"] = priority
+        return {
+            "trader": trader,
+            "trade": generated_trade,
+            "generate": lambda select_by=None: generate(select_by),
+            "maker": maker,
+            "mass": mass,
+            "account_inventory": account_inventory,
+            "trader_inventory": trader_inventory,
+            "at": time.time(),
+        }
+
+    def send_best(self, account, waiting: list) -> str:
+        """
+        [Trade Partners] Compare Traders: sends the best of the waiting
+        trades (Compare By) and drops it from the list. Trades that went
+        stale (old, or our items in them are gone) are dropped too.
+        """
+        now = time.time()
+        owned = account.account_inventory or {}
+        for w in list(waiting):
+            if now - w["at"] >= COMPARE_MAX_SECONDS or not all(
+                key in owned for key in w["trade"]["self_side"]
+            ):
+                waiting.remove(w)
+                self.claims.release(w["trader"], account.account_id)
+        if not waiting:
+            return "no_trade"
+        settings = partner_settings(account)
+
+        def score(w):
+            trade = w["trade"]
+            chance = trade.get("accept_chance")
+            if chance is None:
+                chance = account.partners.accept_chance(
+                    w["trader"], trade["source"], trade["online"], trade.get("traits")
+                )
+            return trade_score(trade, chance, settings["Compare_By"]), chance
+
+        scored = [(score(w), w) for w in waiting]
+        (best_score, chance), best = max(scored, key=lambda pair: pair[0][0])
+        waiting.remove(best)
+        log(
+            f"[PARTNERS] {account.username}: picked {best['trader']} out of {len(scored)} "
+            f"traders (accept chance {chance:.0%}, from {best['trade']['source']})",
+            dontPrint=True,
+        )
+        try:
+            return self.send_prepared(account, best)
+        finally:
+            self.claims.release(best["trader"], account.account_id)
+
+    def send_prepared(self, account, prepared) -> str:
+        """Sends a trade from prepare_trade. Returns like trade_with."""
+        trader = prepared["trader"]
+        generated_trade = prepared["trade"]
+        generate = prepared["generate"]
+        maker = prepared["maker"]
+        mass = prepared["mass"]
+        account_inventory = prepared["account_inventory"]
+        trader_inventory = prepared["trader_inventory"]
+
+        # [Trade Partners] Max Trades Per Hour
+        history = getattr(account, "partners", None)
+        wait = history.pace_wait() if history is not None else 0
+        if wait and not account.config.debug["dont_send_trade"]:
+            log(
+                f"[PARTNERS] {account.username} sent its Max Trades Per Hour, "
+                f"pausing it for {wait / 60:.0f} minutes"
+            )
+            self.json.add_ratelimit_timestamp(
+                account.cookies[".ROBLOSECURITY"], "hit Max Trades Per Hour", hours=wait / 3600
+            )
+            return "next_account"
+
         if not account.config.debug["dont_send_trade"]:
             try:
                 generated_trade = account.send_generated_trade(
-                    trader,
-                    generated_trade,
-                    lambda select_by: account.trade_maker.generate_trade(
-                        account_inventory,
-                        trader_inventory,
-                        offered=account.offered_item_counts(),
-                        about=f"{account.username} -> {trader}: ",
-                        select_by=select_by,
-                    ),
+                    trader, generated_trade, generate
                 )
             except exceptions_types.TradeLimit:
                 if account.config.debug["ignore_limit"]:
@@ -705,6 +1259,16 @@ class Doggo:
                     return "next_account"
                 return "skipped"
             except exceptions_types.UserCannotTrade as e:
+                if e.ours:
+                    log(
+                        f"[TRADING] {account.username} can't trade right now, pausing it "
+                        f"for an hour: {exceptions_types.short_error(e)}",
+                        severityNum=2,
+                    )
+                    self.json.add_ratelimit_timestamp(
+                        account.cookies[".ROBLOSECURITY"], CANT_TRADE, hours=1
+                    )
+                    return "next_account"
                 log(f"[TRADING] {trader} can't trade right now: {e}", dontPrint=True)
                 return "skipped"
             except exceptions_types.TwoFactorError as e:
@@ -725,11 +1289,20 @@ class Doggo:
                 return "skipped"
 
         account.last_sent_trade = time.time()
+        self.handoff.drop(trader)
+        if mass:
+            account.remember_mass_trade(generated_trade.get("trade_id"))
 
         # The trade is sent; a webhook/log problem shouldn't count as a failure
         try:
             self.log_sent_trade(
-                account, trader, generated_trade, account_inventory, trader_inventory
+                account,
+                trader,
+                generated_trade,
+                account_inventory,
+                trader_inventory,
+                maker=maker,
+                mass=bool(mass),
             )
         except (exceptions_types.TradebotError, KeyError, TypeError) as e:
             log(
@@ -739,7 +1312,14 @@ class Doggo:
         return "sent"
 
     def log_sent_trade(
-        self, account, trader, generated_trade, account_inventory, trader_inventory
+        self,
+        account,
+        trader,
+        generated_trade,
+        account_inventory,
+        trader_inventory,
+        maker=None,
+        mass=False,
     ):
         def get_duplicate_items(side: tuple, inventory: dict) -> list:
             assetids = []
@@ -761,8 +1341,9 @@ class Doggo:
             self.rolimons.item_data,
             self.rolimons.projected_json.read_cached(),
         )
+        kind = "Mass sent" if mass else "Sent"
         embed = self.discord_webhook.setup_embed(
-            title=f"Sent a trade with {total_profit} total profit",
+            title=f"{kind} a trade with {total_profit} total profit",
             color=1,
             user_id=trader,
             embed_fields=embed_fields,
@@ -774,7 +1355,9 @@ class Doggo:
 
         log(
             trade_lines(
-                f"[TRADING] {account.username} sent a trade to {trader}",
+                f"[MASS] {account.username} mass sent a trade to {trader}"
+                if mass
+                else f"[TRADING] {account.username} sent a trade to {trader}",
                 embed_fields,
                 total_profit,
             )

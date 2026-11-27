@@ -63,6 +63,26 @@ INBOUND_GAINS = {
     ("Inbound Settings", "Maximum Rap Algorithm Gain"): "Maximum_Algo_Gain",
 }
 
+# [Inbound Settings] item counts -> the [Trading Settings] key they replace for counters
+INBOUND_ITEM_COUNTS = {
+    ("Inbound Settings", "Minimum Items on Your Side"): "MinimumItemsYourSide",
+    ("Inbound Settings", "Maximum Items on Your Side"): "MaximumItemsYourSide",
+    ("Inbound Settings", "Minimum Items on Their Side"): "MinimumItemsTheirSide",
+    ("Inbound Settings", "Maximum Items on Their Side"): "MaximumItemsTheirSide",
+}
+
+# [Mass Sender] gain -> the [Trading Settings] key it replaces for mass trades
+MASS_GAINS = {
+    ("Mass Sender", "Minimum RAP Gain"): "Minimum_RAP_Gain",
+    ("Mass Sender", "Maximum RAP Gain"): "Maximum_RAP_Gain",
+    ("Mass Sender", "Minimum Value Gain"): "Minimum_Value_Gain",
+    ("Mass Sender", "Maximum Value Gain"): "Maximum_Value_Gain",
+    ("Mass Sender", "Minimum Overall Value Gain"): "Minimum_Overall_Gain",
+    ("Mass Sender", "Maximum Overall Value Gain"): "Maximum_Overall_Gain",
+    ("Mass Sender", "Minimum Rap Algorithm Gain"): "Minimum_Algo_Gain",
+    ("Mass Sender", "Maximum Rap Algorithm Gain"): "Maximum_Algo_Gain",
+}
+
 
 DEFAULT_CONFIG = "config.default.cfg"
 
@@ -107,7 +127,7 @@ def _layout():
             "Maximum Items on Their Side": "Max Items Theirs",
             "Trade Robux": "Add Robux",
             "Max Robux": "Max Robux",
-            "Robux Divide Percentage": "Robux Divide Percentage",
+            "Robux Divider": "Robux Divider",
             "Min Overall Value Score Percentage": "Min Overall Score",
             "Max Overall Value Score Percentage": "Max Overall Score",
             "Min RAP Score Percentage": "Min RAP Score",
@@ -149,6 +169,7 @@ def _layout():
         },
         ("Filtering Users", "Finding Traders"): {
             "Minimum Total Items": "Min Trader Items",
+            "Maximum Total Value": "Max Trader Value",
         },
         ("Projected Detection", "Projected"): {
             "Detect Rolimons Projecteds": "Use Rolimons Projected Flag",
@@ -156,13 +177,20 @@ def _layout():
             "Maximum Graph Difference": "Max Price Rise",
             "Minimum Graph Difference": "Max Price Drop",
             "Prioritize Sending Projecteds": "Prioritize Sending Projecteds",
+            "MinPriceDifference": "Min Price Difference",
         },
         ("Inbound Settings", "Inbounds"): {
             **gains,
+            "Minimum Items on Your Side": "Min Items Yours",
+            "Maximum Items on Your Side": "Max Items Yours",
+            "Minimum Items on Their Side": "Min Items Theirs",
+            "Maximum Items on Their Side": "Max Items Theirs",
             "Accept Valid Trades": "Accept Good Trades",
             "Counter Trades": "Counter",
             "Dont Counter Wins": "Skip Countering Wins",
             "Decline If No Counter": "Decline If No Counter",
+            "Lower Profit If No Counter": "Lower Profit If No Counter",
+            "Lowest Profit Percent": "Lowest Profit Percent",
             "Maximum Amount of Duplicate Items": "Max Duplicates Owned",
             "Maximum Amount of Trader Duplicate Items": "Max Duplicates From Trader",
             "Max Counters Per Trader": "Max Counters Per Trader",
@@ -170,6 +198,13 @@ def _layout():
             "Instant Replies To Call It A Bot": "Bot Replies",
             "Counter Memory Hours": "Counter Memory Hours",
             "Check Inbounds Every Minutes": "Check Every Minutes",
+        },
+        ("Mass Sender", "Mass Sender"): {
+            **gains,
+            "Enable Mass Sending": "Enabled",
+            "Always Receive": "Always Receive",
+            "Always send": "Always Send",
+            "Resend After Days": "Resend After Days",
         },
         ("Outbound Settings", "Outbounds"): {
             "Outbound Minimum Gain Offset to Cancel": "Overall And RAP Cancel Offset",
@@ -224,7 +259,8 @@ class ConfigHandler:
         self.discord_settings = self.load_discord()
         self.outbound = self.load_outbound()
         self.trade_ads = self.load_trade_ads()
-        # self.mass_sender = self.load_mass_sender()
+        self.mass_sender = self.load_mass_sender()
+        self.trade_partners = self.load_trade_partners()
         # Check if config is filled out
         self.validate_config()
 
@@ -283,6 +319,129 @@ class ConfigHandler:
         elif max_gain is not None:
             return max_profit <= max_gain
         return True
+
+    TRADE_PARTNERS_DEFAULTS = {
+        "Default_Cooldown_Days": 5,
+        "Declined_Cooldown_Days": 5,
+        "Expired_Cooldown_Days": 5,
+        "Accepted_Cooldown_Days": 5,
+        "Max_Declines": None,
+        "Prefer_Online": False,
+        "Max_Items_On_Hold": None,
+        # Rolimons profiles: off unless asked for
+        "Check_Rolimons_Profile": False,
+        "Max_Profile_Lookups_Per_Minute": 6,
+        "Profile_Cache_Days": 3,
+        "Max_Days_Offline": None,
+        "Min_Active_Days": None,
+        "Min_Value_Growth": None,
+        "Max_Value_Growth": None,
+        "Use_Wishlist": False,
+        "Compare_Traders": 1,
+        "Compare_By": "accept_chance",
+        "Learn_Items": False,
+        "Match_Ad_Requests": False,
+        # Older configs: off
+        "Remember_Trade_Ads_Hours": 0,
+        "Daily_Trade_Limit": 100,
+        "Max_Trades_Per_Hour": None,
+        "Reserved_Trades": 0,
+    }
+    COMPARE_BY = ("accept_chance", "likely_profit", "profit")
+
+    def load_trade_partners(self):
+        """
+        [Trade Partners]: who gets the account's trades. Missing settings
+        (older configs) keep the old behaviour: a 5 day cooldown for everyone.
+        """
+        settings = dict(self.TRADE_PARTNERS_DEFAULTS)
+
+        def invalid(section, option, why):
+            self.invalid_settings.append(f"{self.shown(section, option)} ({why})")
+
+        default = self.get_float_default("Trade Partners", "Default Cooldown Days", 5)
+        if default is None or default == "Not Set" or default < 0:
+            if default is not None and default != "Not Set":
+                invalid("Trade Partners", "Default Cooldown Days", "must be 0 or more")
+            default = 5
+        settings["Default_Cooldown_Days"] = default
+        # The outcome cooldowns default to Default Cooldown Days
+        for section, option, key in (
+            ("Trade Partners", "Declined Cooldown Days", "Declined_Cooldown_Days"),
+            ("Trade Partners", "Expired Cooldown Days", "Expired_Cooldown_Days"),
+            ("Trade Partners", "Accepted Cooldown Days", "Accepted_Cooldown_Days"),
+        ):
+            value = self.get_float_default(section, option, default)
+            if value is None:
+                value = default
+            elif value == "Not Set" or value < 0:
+                if value != "Not Set":
+                    invalid(section, option, "must be 0 or more")
+                value = default
+            settings[key] = value
+
+        # None = off
+        for section, option, key in (
+            ("Trade Partners", "Max Declines", "Max_Declines"),
+            ("Trade Partners", "Max Items On Hold", "Max_Items_On_Hold"),
+            ("Trade Partners", "Max Trades Per Hour", "Max_Trades_Per_Hour"),
+            ("Trade Partners", "Max Days Offline", "Max_Days_Offline"),
+            ("Trade Partners", "Min Active Days", "Min_Active_Days"),
+            ("Trade Partners", "Profile Cache Days", "Profile_Cache_Days"),
+            ("Trade Partners", "Remember Trade Ads Hours", "Remember_Trade_Ads_Hours"),
+        ):
+            value = self.get_float_default(section, option, None)
+            if value == "Not Set":
+                continue
+            if value is not None and value < 0:
+                invalid(section, option, "must be 0 or more, or None")
+                continue
+            settings[key] = value
+        for key in ("Profile_Cache_Days", "Remember_Trade_Ads_Hours"):
+            if settings[key] is None:
+                settings[key] = 0
+        # Value growth can be negative (-0.2 = lost 20%)
+        for section, option, key in (
+            ("Trade Partners", "Min Value Growth", "Min_Value_Growth"),
+            ("Trade Partners", "Max Value Growth", "Max_Value_Growth"),
+        ):
+            value = self.get_float_default(section, option, None)
+            if value != "Not Set":
+                settings[key] = value
+
+        for section, option, key, lowest in (
+            ("Trade Partners", "Compare Traders", "Compare_Traders", 1),
+            ("Trade Partners", "Daily Trade Limit", "Daily_Trade_Limit", 1),
+            ("Trade Partners", "Reserved Trades", "Reserved_Trades", 0),
+            ("Trade Partners", "Max Profile Lookups Per Minute", "Max_Profile_Lookups_Per_Minute", 1),
+        ):
+            value = self.get_int_default(section, option, settings[key])
+            if value == "Not Set":
+                continue
+            if value is None or value < lowest:
+                invalid(section, option, f"must be a whole number, {lowest} or more")
+                continue
+            settings[key] = value
+
+        for section, option, key in (
+            ("Trade Partners", "Prefer Online", "Prefer_Online"),
+            ("Trade Partners", "Learn Items", "Learn_Items"),
+            ("Trade Partners", "Match Ad Requests", "Match_Ad_Requests"),
+            ("Trade Partners", "Check Rolimons Profile", "Check_Rolimons_Profile"),
+            ("Trade Partners", "Use Wishlist", "Use_Wishlist"),
+        ):
+            value = self.get_boolean(section, option)
+            if value is not None and value != "Not Set":
+                settings[key] = value
+
+        compare = self.get_string("Trade Partners", "Compare By")
+        if compare and compare != "Not Set":
+            compare = compare.strip().lower()
+            if compare in self.COMPARE_BY:
+                settings["Compare_By"] = compare
+            else:
+                invalid("Trade Partners", "Compare By", "must be " + ", ".join(self.COMPARE_BY))
+        return settings
 
     def load_trade_ads(self):
         """[Trade Ads]: Rolimons trade ads. Missing settings use the defaults."""
@@ -464,6 +623,11 @@ class ConfigHandler:
             "Minimum_Total_Items": self.get_int(
                 "Filtering Users", "Minimum Total Items"
             ),
+            # Skip traders whose tradeable items are worth more than this
+            # (Rolimons value, RAP for unvalued). None or missing = no limit
+            "Maximum_Total_Value": self.get_float_default(
+                "Filtering Users", "Maximum Total Value", None
+            ),
         }
 
     def load_debug(self):
@@ -568,7 +732,7 @@ class ConfigHandler:
         "Minimum_Algo_Gain": ("Trading Settings", "Minimum Rap Algorithm Gain"),
         "Maximum_Algo_Gain": ("Trading Settings", "Maximum Rap Algorithm Gain"),
         "TradeRobux": ("Trading Settings", "Trade Robux"),
-        "RobuxDividePercentage": ("Trading Settings", "Robux Divide Percentage"),
+        "Robux_Divider": ("Trading Settings", "Robux Divider"),
         "MaxRobux": ("Trading Settings", "Max Robux"),
         "MinOverallValueScorePercentage": ("Trading Settings", "Min Overall Value Score Percentage"),
         "MaxOverallValueScorePercentage": ("Trading Settings", "Max Overall Value Score Percentage"),
@@ -636,9 +800,8 @@ class ConfigHandler:
                 "Trading Settings", "Maximum Rap Algorithm Gain"
             ),
             "TradeRobux": self.get_boolean("Trading Settings", "Trade Robux"),
-            "RobuxDividePercentage": self.get_float(
-                "Trading Settings", "Robux Divide Percentage"
-            ),
+            # Robux added = (their RAP - your RAP) / this (missing = 4)
+            "Robux_Divider": self._robux_divider(),
             "MaxRobux": self.get_float("Trading Settings", "Max Robux"),
             "MinOverallValueScorePercentage": self.get_float(
                 "Trading Settings", "Min Overall Value Score Percentage"
@@ -674,6 +837,18 @@ class ConfigHandler:
             "TradeForGears": self.get_boolean("Trading Settings", "Trade For Gears"),
         }
 
+    def _robux_divider(self):
+        """[Trade Rules] Robux Divider: a number above 0, missing = 4."""
+        value = self.get_float_default("Trading Settings", "Robux Divider", 4)
+        if value == "Not Set":  # already reported
+            return 4
+        if value is None or value <= 0:
+            self.invalid_settings.append(
+                f"{self.shown('Trading Settings', 'Robux Divider')} (must be a number above 0)"
+            )
+            return 4
+        return value
+
     def load_inbounds(self):
         return {
             "CounterTrades": self.get_boolean("Inbound Settings", "Counter Trades"),
@@ -693,6 +868,20 @@ class ConfigHandler:
                 self.get_float("Inbound Settings", "Check Inbounds Every Minutes"), 30
             ),
             "Gains": self.load_inbound_gains(),
+            # Off unless set: it sends counters below your inbound profit
+            "Lower_Profit_If_No_Counter": bool(
+                self.get_boolean("Inbound Settings", "Lower Profit If No Counter")
+            ),
+            # Lowest Profit Percent as a share (0.5 = half); missing = 50, None = 0
+            "Lowest_Profit_Share": min(
+                max(
+                    self.get_float_default("Inbound Settings", "Lowest Profit Percent", 50)
+                    or 0,
+                    0,
+                ),
+                100,
+            )
+            / 100,
             # Counter loops (missing = these defaults, 0 = off)
             "Max_Counters_Per_Trader": self._whole_number(
                 "Inbound Settings", "Max Counters Per Trader", 3
@@ -729,14 +918,20 @@ class ConfigHandler:
 
     def load_inbound_gains(self) -> dict:
         """
-        [Inbound Settings] gains, for accepting and countering. Only the ones
-        that are set: the rest use [Trading Settings] (or the account's config).
+        [Inbound Settings] gains, for accepting and countering, and item
+        counts, for countering. Only the ones that are set: the rest use
+        [Trading Settings] (or the account's config).
         """
         gains = {
             key: self.get_float(section, option)
             for (section, option), key in INBOUND_GAINS.items()
             if self.config.has_option(section, option)
         }
+        gains.update(
+            (key, self.get_int(section, option))
+            for (section, option), key in INBOUND_ITEM_COUNTS.items()
+            if self.config.has_option(section, option)
+        )
         return gains
 
     def load_projected_detection(self):
@@ -751,6 +946,8 @@ class ConfigHandler:
             "MinimumGraphDifference": self.get_float_default(
                 "Projected Detection", "Minimum Graph Difference", -0.35
             ),
+            # RAP items whose lowest price is this far from RAP (either way)
+            # are projected. None or missing = off
             "MinPriceDifference": self.get_float(
                 "Projected Detection", "MinPriceDifference"
             ),
@@ -766,12 +963,51 @@ class ConfigHandler:
         }
 
     def load_mass_sender(self):
+        """
+        [Mass Sender]: before normal trades, send a trade to every owner of
+        the Always Receive items. Its profit settings replace [Profit] for
+        those trades (only the ones that are set, like [Inbounds]).
+        """
+        section = "Mass Sender"
+
+        def invalid(option, why):
+            self.invalid_settings.append(f"{self.shown(section, option)} ({why})")
+
+        def item_ids(values, option):
+            ids = []
+            for raw in values:
+                number = item_number(raw)
+                if not number or number.lower() == "none":
+                    continue
+                if not number.isdigit():
+                    invalid(option, "must be item IDs separated by commas")
+                    return []
+                ids.append(number)
+            return list(dict.fromkeys(ids))
+
+        enabled = self.get_boolean("Mass Sender", "Enable Mass Sending") is True
+        targets = item_ids(self.get_list("Mass Sender", "Always Receive"), "Always Receive")
+        if enabled and not targets:
+            invalid("Always Receive", "Enabled = True needs at least one item ID")
+        resend = self.get_float_default("Mass Sender", "Resend After Days", 7)
+        if resend == "Not Set":
+            resend = 7
+        elif resend is None or resend <= 0:
+            invalid("Resend After Days", "must be a number above 0")
+            resend = 7
+        gains = {
+            key: self.get_float(s, option)
+            for (s, option), key in MASS_GAINS.items()
+            if self.config.has_option(s, option)
+        }
         return {
-            "Enable_Mass_Sending": self.get_boolean(
-                "Mass Sender", "Enable Mass Sending"
-            ),
-            "Always_send": self.get_list_of_ints("Mass Sender", "Always send"),
-            "Always_Receive": self.get_list_of_ints("Mass Sender", "Always Receive"),
+            "Enabled": enabled,
+            "Always_Receive": targets,
+            "Always_Send": item_ids(self.get_list("Mass Sender", "Always send"), "Always Send"),
+            "Resend_After_Days": resend,
+            # True = no normal trading after the Mass Sender is done
+            "Only_Mass_Send": self.get_boolean("Mass Sender", "Only Mass Send") is True,
+            "Gains": gains,
         }
 
     def get_int(self, section, option):

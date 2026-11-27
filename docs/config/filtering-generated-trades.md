@@ -6,7 +6,7 @@ How long the bot searches, and which trade it picks when several pass.
 
 | Setting | What it does |
 |---|---|
-| `Max Seconds Per Account` | If an account hasn't sent a trade in this many seconds, move on to your next account. |
+| `Max Seconds Per Account` | If an account hasn't sent a trade in this many seconds, it starts a new round (reloads its items and recent traders). Every account trades at the same time. |
 | `Max Seconds Per Trader` | Time limit for finding a trade with one person. When time's up, it picks from what it found, or moves on if it found nothing. |
 | `Stop After Passing Trades` | Stop searching once more than this many trades pass, then pick one. `None` = keep searching until the time limit. Lower is faster. |
 | `Pick Trade By` | Which passing trade gets sent. See below. |
@@ -32,6 +32,8 @@ It goes through your items one at a time, then in pairs, then threes, and so on,
 | `lowest_demand` / `highest_demand` | Lowest / highest Rolimons demand of all items added up |
 | `lowest_volume_gain` / `highest_volume_gain` | Daily sales you get minus daily sales you give |
 | `lowest_sum_of_volume` / `highest_sum_of_volume` | Daily sales of all items added up |
+| `highest_likely_profit` | Accept chance × profit: the trade most worth one of your daily trades. Accept chance is learned from results ([Trade Partners](trade-partners.md)). |
+| `highest_accept_chance` | Most likely to be accepted, then most profit. |
 | `upgrade` | You give more items than you get |
 | `downgrade` | You get more items than you give |
 | `random` | Any of them |

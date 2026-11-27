@@ -33,6 +33,6 @@ A one-day spike or dip doesn't move the typical price, so an item whose price we
 | `Max Price Rise` | How far **below** today's price the typical price can be. `0.35` = 35%. Default `0.35`. |
 | `Max Price Drop` | How far **above** today's price the typical price can be, as a negative number. `-0.35` = 35%. Default `-0.35`. |
 | `Prioritize Sending Projecteds` | `True` (default) picks the passing trade that gives away the most of your projected items, so you get rid of them before their price drops. `False` leaves them to `Pick Trade By` like any other item. |
-| `MinPriceDifference` | **No effect.** Never used, even in older versions. Safe to delete. |
+| `Min Price Difference` | **RAP items only** (no Rolimons value). Projected when the item's lowest price on the market is at least this far from its RAP, **above or below**. `0.3` = 30% of RAP, a whole number = Robux. `None` (default) = off. Items nobody is selling aren't checked. Example: RAP 1,000 with `0.3` → projected if the lowest price is under 700 or over 1,300. |
 
 For `Max Price Rise` and `Max Price Drop`: a number between -1 and 1 is a share of today's price, a whole number is Robux (e.g. `1000` = 1,000 Robux below today), and `None` turns that direction off. Setting `Max Price Drop = None` still catches spikes but stops flagging items that crashed.
