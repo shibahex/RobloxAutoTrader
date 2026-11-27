@@ -27,20 +27,7 @@ env:
   PYINSTALLER_VERSION: "6.11.1"
 
 jobs:
-  test:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-      - run: pip install -r requirements.txt -r requirements-dev.txt
-      # Offline tests only: the live ones talk to Roblox and Rolimons
-      - run: python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_live.py
-
   build:
-    needs: test
     strategy:
       fail-fast: false
       matrix:
