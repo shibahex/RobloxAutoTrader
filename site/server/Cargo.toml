@@ -1,0 +1,23 @@
+[package]
+name = "tradebot-site"
+description = "A local web page for TradebotRBX's settings and accounts"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+shared.workspace = true
+serde.workspace = true
+# preserve_order: cookies.json keeps its key order when saved
+serde_json = { workspace = true, features = ["preserve_order"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+rust-embed = "8"
+mime_guess = "2"
+# Rustls with ring: no OpenSSL or CMake needed to build
+ureq = { version = "3", features = ["json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+webbrowser = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
