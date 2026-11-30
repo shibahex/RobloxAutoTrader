@@ -138,6 +138,16 @@ def written_names(text: str, values: dict) -> dict:
     return renamed
 
 
+# An account's own whole config, used instead of config.cfg when it exists
+ACCOUNT_CONFIG_DIR = os.path.join("configs", "accounts")
+
+
+def config_file_for(user_id) -> str:
+    """The config an account trades with: its own file, else config.cfg."""
+    own = os.path.join(ACCOUNT_CONFIG_DIR, f"{user_id}.cfg")
+    return own if os.path.exists(own) else "config.cfg"
+
+
 # Account settings: key -> (ConfigHandler dict it overrides, section, option)
 ACCOUNT_OPTIONS = {
     key: (attr, section, option)
@@ -151,6 +161,10 @@ ACCOUNT_OPTIONS = {
 }
 # Settings that are a list of item IDs
 LIST_OPTIONS = {"NFT", "NFR"}
+# An account's own [Mass Sender] (account_configs.jsonc), a dict over
+# ConfigHandler.mass_sender's keys. Not a single setting: the Config
+# Manager's account menus leave it alone.
+MASS_SENDER_KEY = "Mass_Sender"
 
 
 def shown_name(key) -> tuple[str, str]:
@@ -227,6 +241,12 @@ class HandleConfigs:
         """
         settings = self.get_config(user_id)
         for key, value in settings.items():
+            # [Mass Sender] for this account only (set in the web page)
+            if key == MASS_SENDER_KEY:
+                if isinstance(value, dict):
+                    gains = {**config.mass_sender.get("Gains", {}), **value.get("Gains", {})}
+                    config.mass_sender = {**config.mass_sender, **value, "Gains": gains}
+                continue
             attr = ACCOUNT_OPTIONS.get(key, ("trading",))[0]
             getattr(config, attr)[key] = value
         return bool(settings)
@@ -346,7 +366,10 @@ class HandleConfigs:
             _, section, option = ACCOUNT_OPTIONS[key]
             text = shown_value(key, value) if key in LIST_OPTIONS else config_text(key, value)
             values[(section, option)] = text
-        unknown = [k for k in account if k not in ACCOUNT_OPTIONS and k not in UNUSED_OPTIONS]
+        unknown = [
+            k for k in account
+            if k not in ACCOUNT_OPTIONS and k not in UNUSED_OPTIONS and k != MASS_SENDER_KEY
+        ]
 
         with open(path, encoding="utf-8") as f:
             text = f.read()

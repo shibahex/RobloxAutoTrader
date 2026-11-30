@@ -120,6 +120,12 @@ def terminal_width() -> int | None:
         return None
 
 
+# Runs with these flags are tools, not the bot (see helper_run)
+HELPER_FLAGS = ("--sample-trades", "--trade-options", "--send-trade", "--account-settings", "--browser-login", "--version")
+# A log written to this recently is a running bot's: never cleaned up
+RECENT_LOG_SECONDS = 6 * 3600
+
+
 class Logging:
     """Prints messages and saves them to logs/<start time>.log."""
 
@@ -168,18 +174,39 @@ class Logging:
         logging.info(saved)
 
     @staticmethod
-    def cleanupLogs(log_dir="logs", maxLogs=5):
+    def cleanupLogs(log_dir="logs", maxLogs=5, keep_recent_seconds=RECENT_LOG_SECONDS):
+        """
+        Deletes all but the newest maxLogs logs. Logs written to in the last
+        keep_recent_seconds stay whatever their count: a bot that's running
+        still writes to its log.
+        """
         log_files = [f for f in os.listdir(log_dir) if f.endswith(".log")]
         log_files = sorted(
             log_files,
             key=lambda x: os.path.getmtime(os.path.join(log_dir, x)),
             reverse=True,
         )
+        now = time.time()
         for file in log_files[maxLogs:]:
-            os.remove(os.path.join(log_dir, file))
+            path = os.path.join(log_dir, file)
+            if now - os.path.getmtime(path) < keep_recent_seconds:
+                continue
+            os.remove(path)
+
+
+def helper_run(argv=None, modules=None) -> bool:
+    """
+    True for short runs that aren't the bot: the web page's tools
+    (--sample-trades...) and tests. Their logs go to logs/tools, so they
+    never push the bot's own logs out.
+    """
+    argv = sys.argv if argv is None else argv
+    modules = sys.modules if modules is None else modules
+    return "pytest" in modules or any(flag in argv for flag in HELPER_FLAGS)
 
 
 # Instantiate the logger globally
-logger = Logging()
+LOG_DIR = os.path.join("logs", "tools") if helper_run() else "logs"
+logger = Logging(LOG_DIR)
 log = logger.log
-logger.cleanupLogs()
+logger.cleanupLogs(LOG_DIR)

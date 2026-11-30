@@ -1,5 +1,6 @@
 import requests
 from datetime import datetime, timedelta
+import os
 import time
 import threading
 import pyotp
@@ -9,9 +10,10 @@ import hashlib
 import rolimons_api
 from handler.handle_requests import RequestsHandler
 from handler.counter_history import CounterHistory, trade_signature
+from handler.inbound_accepts import InboundAccepts
 from handler.trade_partners import PartnerHistory, trade_view
 from handler.handle_discord import DiscordHandler
-from handler.handle_config import ConfigHandler, on_item_list
+from handler.handle_config import ConfigHandler, item_number, on_item_list
 from handler.owner_pages import OwnerPages
 from handler.handle_json import JsonHandler
 from handler.handle_2fa import AuthHandler
@@ -27,7 +29,7 @@ from trade_algorithm import (
     reason_text,
     trade_lines,
 )
-from handler.account_settings import HandleConfigs
+from handler.account_settings import HandleConfigs, config_file_for
 from handler.handle_logs import log
 from handler import exceptions_types
 from handler.exceptions_types import (
@@ -165,6 +167,8 @@ class RobloxAPI:
         self.counter_timer = 0
         # Accepted inbounds already posted to the Completed webhook
         self.posted_accepts = set()
+        # Accepted inbounds Roblox hadn't completed yet: trade id -> (trader, overall profit)
+        self.pending_accepts = {}
 
         self.account_configs = HandleConfigs()
 
@@ -192,42 +196,14 @@ class RobloxAPI:
             self.auth_handler = AuthHandler()
             self.account_id, self.username = self.fetch_userid_and_name()
 
-            # This account's own settings over config.cfg's
+            # Its own whole config (configs/accounts/ID.cfg) instead of
+            # config.cfg, then its own settings over that
+            if config_file_for(self.account_id) != "config.cfg":
+                self.config = ConfigHandler(config_file_for(self.account_id))
+                self.rolimon.config = self.config
             self.account_configs.apply(self.config, self.account_id)
-            self.trade_maker = TradeMaker(config=self.config)
-            self.outbound_trader = TradeMaker(
-                config=self.config, is_outbound_checker=True
-            )
-            # Inbound trades use the [Inbound Settings] gains, when set
-            inbound_gains = self.config.inbounds.get("Gains")
-            self.inbound_trader = TradeMaker(
-                config=self.config, is_inbound_checker=True, gains=inbound_gains
-            )
-            self.counter_maker = TradeMaker(config=self.config, gains=inbound_gains)
-            # Counters we sent are judged by the inbound gains, not the trading ones
-            self.counter_checker = TradeMaker(
-                config=self.config, is_outbound_checker=True, gains=inbound_gains
-            )
-            # Counters sent with lower profit only have to stay a win
-            self.loose_counter_checker = TradeMaker(
-                config=self.config,
-                is_outbound_checker=True,
-                gains={**(inbound_gains or {}), **LOOSE_COUNTER_GAINS},
-            )
-            # [Mass Sender] trades use its gains, when set
-            mass_gains = self.config.mass_sender.get("Gains")
-            self.mass_maker = TradeMaker(config=self.config, gains=mass_gains)
-            self.mass_checker = TradeMaker(
-                config=self.config, is_outbound_checker=True, gains=mass_gains
-            )
-            self.counter_history = CounterHistory(
-                account_id=self.account_id,
-                memory_hours=self.config.inbounds["Counter_Memory_Hours"],
-            )
-            # [Trade Partners]: what became of the trades we sent
-            self.partners = PartnerHistory(
-                self.config.trade_partners, account_id=self.account_id
-            )
+            self.config_files_at = self._config_files_at()
+            self.build_makers()
 
             # log("getting self")
             self.self_duplicates = {}
@@ -254,6 +230,102 @@ class RobloxAPI:
 
             self.request_handler.generate_csrf()
             self.last_generated_csrf_timer = time.time()
+
+    def build_makers(self):
+        """The TradeMakers and histories that read this account's config."""
+        self.trade_maker = TradeMaker(config=self.config)
+        self.outbound_trader = TradeMaker(
+            config=self.config, is_outbound_checker=True
+        )
+        # Inbound trades use the [Inbound Settings] gains, when set
+        inbound_gains = self.config.inbounds.get("Gains")
+        self.inbound_trader = TradeMaker(
+            config=self.config, is_inbound_checker=True, gains=inbound_gains
+        )
+        self.counter_maker = TradeMaker(config=self.config, gains=inbound_gains)
+        # Counters we sent are judged by the inbound gains, not the trading ones
+        self.counter_checker = TradeMaker(
+            config=self.config, is_outbound_checker=True, gains=inbound_gains
+        )
+        # Counters sent with lower profit only have to stay a win
+        self.loose_counter_checker = TradeMaker(
+            config=self.config,
+            is_outbound_checker=True,
+            gains={**(inbound_gains or {}), **LOOSE_COUNTER_GAINS},
+        )
+        # [Mass Sender] trades use its gains, when set. With a Config File,
+        # that file's [Profit] instead (config.cfg's for what it doesn't set)
+        mass_config = self.mass_config()
+        mass_gains = None if mass_config is not self.config else self.config.mass_sender.get("Gains")
+        self.mass_maker = TradeMaker(config=mass_config, gains=mass_gains)
+        self.mass_checker = TradeMaker(
+            config=mass_config, is_outbound_checker=True, gains=mass_gains
+        )
+        self.counter_history = CounterHistory(
+            account_id=self.account_id,
+            memory_hours=self.config.inbounds["Counter_Memory_Hours"],
+        )
+        # [Trade Partners]: what became of the trades we sent
+        self.partners = PartnerHistory(
+            self.config.trade_partners, account_id=self.account_id
+        )
+        # Inbounds we accepted, for value made on the web page
+        self.inbound_accepts = InboundAccepts(account_id=self.account_id)
+
+    def mass_config(self) -> ConfigHandler:
+        """
+        The config [Mass Sender] trades are made with: the account's config
+        with the Config File's settings over it (only its own lines count,
+        so it can be short). No Config File = the account's config.
+        """
+        overlay = self.config.mass_sender.get("Config_File")
+        if not overlay:
+            return self.config
+        try:
+            return ConfigHandler(config_file_for(getattr(self, "account_id", None)), overlay=overlay)
+        except Exception as e:  # a broken file: mass trades use the normal config
+            log(f"[MASS] Couldn't use Config File {overlay}, using the normal config: {e}", severityNum=2)
+            return self.config
+
+    def _config_files_at(self) -> tuple:
+        """
+        When the account's config (its own, else config.cfg),
+        account_configs.jsonc and the [Mass Sender] Config File last changed.
+        Making or removing its own config changes the path, so that counts too.
+        """
+        def at(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return None
+
+        path = config_file_for(getattr(self, "account_id", None))
+        mass_file = self.config.mass_sender.get("Config_File")
+        return path, at(path), at("account_configs.jsonc"), mass_file, mass_file and at(mass_file)
+
+    def reload_config_if_changed(self) -> bool:
+        """
+        Reads config.cfg (and this account's own settings) again when either
+        file changed since it was loaded, e.g. saved from the web page while
+        the bot runs. Returns True when it reloaded. A config with mistakes
+        is left out: the old one keeps running and the error is logged.
+        """
+        now = self._config_files_at()
+        if now == getattr(self, "config_files_at", now):
+            return False
+        self.config_files_at = now
+        try:
+            config = ConfigHandler(config_file_for(self.account_id))
+            HandleConfigs().apply(config, self.account_id)
+        except Exception as e:  # a half-written or broken config: keep the old one
+            log(f"[CONFIG] config.cfg changed but couldn't be read, still using the old one: {e}", severityNum=2)
+            return False
+        self.config = config
+        self.rolimon.config = config
+        self.build_makers()
+        self.config_changed_at = self._config_changed_at()
+        log(f"[CONFIG] {self.username} is now using the changed config")
+        return True
 
     def check_premium(self, userid):
         """
@@ -663,8 +735,8 @@ class RobloxAPI:
              accepting one usually moves items the other inbounds asked for
           3. counter: keep, counter or decline the ones that weren't accepted
         Returns how many were accepted/countered/declined/kept.
-        A TradeLimit stops countering but accepting carries on; it's re-raised
-        at the end so the caller can record the limit. CookieInvalid is raised
+        A TradeLimit stops countering for this pass but accepting carries on;
+        it's re-raised at the end so the caller can say so. CookieInvalid is raised
         right away; other errors only skip the trade they happened on.
         """
         results = {"accepted": 0, "countered": 0, "declined": 0, "kept": 0}
@@ -714,7 +786,7 @@ class RobloxAPI:
             try:
                 outcome = self._counter_inbound(inbound, counter)
             except exceptions_types.TradeLimit as e:
-                log(f"[INBOUND] Trade limit hit, not countering anymore: {e}")
+                log(f"[INBOUND] Roblox refused a counter, no more counters this pass: {e}")
                 trade_limit = e
                 counter = False
                 continue
@@ -787,7 +859,7 @@ class RobloxAPI:
                 reason = self._inbound_reject_reason(trade)
             if reason is not None:
                 log(
-                    f"[INBOUND] Not accepting {trade_id}: {reason_text(reason)}",
+                    f"[INBOUND] Not accepting {trade_id} from {trader_id} ({self.username}): {reason_text(reason)}",
                     dontPrint=True,
                 )
         return {
@@ -850,9 +922,11 @@ class RobloxAPI:
                 continue
 
             given_away |= inbound["instance_ids"]
+            profit = self._overall_profit(trade)
             # Roblox answering the accept doesn't mean the trade went through
             status = self._accepted_status(trade_id)
             if status != "Completed":
+                self.pending_accepts[str(trade_id)] = (inbound["trader_id"], profit)
                 log(
                     f"[INBOUND] Accepted trade {trade_id} from {inbound['trader_id']}, "
                     f"but Roblox says it's {status or 'unknown'}, not completed. "
@@ -862,13 +936,14 @@ class RobloxAPI:
                 continue
 
             results["accepted"] += 1
+            self.inbound_accepts.record(trade_id, inbound["trader_id"], profit)
             # same counting as fetch_inventory: first copy is 0, each extra +1
             for item_id in map(str, trade["their_side_item_ids"]):
                 owned = self.self_duplicates.get(item_id)
                 self.self_duplicates[item_id] = 0 if owned is None else owned + 1
             log(
                 f"[INBOUND] Accepted trade {trade_id} from {inbound['trader_id']} "
-                f"(overall {self._overall_profit(trade):+})"
+                f"({self.username}, overall {profit:+})"
             )
             if self.post_trade_webhook(
                 "Completed_Webhook",
@@ -901,6 +976,10 @@ class RobloxAPI:
             return "kept"
 
         loop = self._counter_loop_reason(trader_id)
+        if loop and self.config.inbounds["Never_Decline"]:
+            # Counter spam: stop countering them, but don't decline
+            log(f"[INBOUND] Leaving {trade_id} from {trader_id}, not countering: {loop}", dontPrint=True)
+            return "kept"
         if loop:
             if not self._decline_trade(trade_id):
                 return "failed"
@@ -1022,10 +1101,39 @@ class RobloxAPI:
                     return f"too many copies of {item_id} from one trader"
         return None
 
+    def kept_for_mass(self) -> set:
+        """
+        [Mass Sender] Keep For Mass Trades: the Always Send item IDs that only
+        mass trades may give. Empty when it's off.
+        """
+        mass = getattr(self.config, "mass_sender", None) or {}
+        if not (mass.get("Enabled") and mass.get("Keep_For_Mass")):
+            return set()
+        return set(mass.get("Always_Send") or [])
+
+    def normal_inventory(self, inventory=None) -> dict | None:
+        """Our items a normal trade or counter may give (Keep For Mass Trades)."""
+        inventory = self.account_inventory if inventory is None else inventory
+        kept = self.kept_for_mass()
+        if not kept or not inventory:
+            return inventory
+        return {
+            key: item for key, item in inventory.items() if item_number(item["item_id"]) not in kept
+        }
+
     def _inbound_reject_reason(self, trade):
         """Why an inbound shouldn't be accepted, or None if it passes the config."""
-        if trade.get("self_robux"):
-            return f"asks for {trade['self_robux']} robux"
+        kept = self.kept_for_mass()
+        giving = [i for i in trade["self_side_item_ids"] if item_number(i) in kept]
+        if giving:
+            return f"gives {giving}, kept for mass trades (Keep For Mass Trades)"
+        pay = trade.get("self_robux") or 0
+        if pay:
+            limit = self.config.inbounds["Max_Robux_To_Pay"]
+            if pay > limit:
+                return f"asks for {pay} robux (Max Robux To Pay is {limit:g})"
+            if pay > (self.account_robux or 0):
+                return f"asks for {pay} robux, but {self.username} has {self.account_robux or 0}"
 
         projected = self._projected_items(trade["their_side_item_ids"])
         if projected:
@@ -1053,6 +1161,7 @@ class RobloxAPI:
             their_rap_algo=trade["their_rap_algo"],
             their_value=trade["their_value"],
             their_overall_value=trade["their_overall_value"],
+            robux=pay,
             their_robux=trade.get("their_robux"),
         )
         return None if valid else reason
@@ -1187,10 +1296,14 @@ class RobloxAPI:
             return "failed"
 
         maker = self.counter_maker
+        # Keep For Mass Trades: counters never give those items
+        mine = self.normal_inventory()
+        if not mine:
+            return "failed"
 
         def generate(select_by=None):
             return maker.generate_trade(
-                self.account_inventory,
+                mine,
                 trader_inventory,
                 counter_trade=True,
                 offered=self.offered_item_counts(),
@@ -1217,7 +1330,8 @@ class RobloxAPI:
             if not generated_trade:
                 maker, loosened = self.counter_maker, None
         if not generated_trade:
-            if not self.config.inbounds["Decline_If_No_Counter"]:
+            inbounds = self.config.inbounds
+            if not inbounds["Decline_If_No_Counter"] or inbounds["Never_Decline"]:
                 log(
                     f"[INBOUND] No counter for {trade_id} passed your config, "
                     "leaving it\n" + failed_text(getattr(self.counter_maker, "last_failed", {}))
@@ -1694,6 +1808,9 @@ class RobloxAPI:
                 )
 
             for trade_id in unlogged_trades:
+                accepted = self.pending_accepts.pop(str(trade_id), None)
+                if accepted is not None:
+                    self.inbound_accepts.record(trade_id, *accepted)
                 if str(trade_id) in self.posted_accepts:
                     self.posted_accepts.discard(str(trade_id))
                     continue  # already posted when it was accepted
@@ -1972,10 +2089,14 @@ class RobloxAPI:
         ]
         check_valued = self.config.projected_detection.get("Check_Valued_Items", False)
         min_price_difference = self.config.projected_detection.get("MinPriceDifference")
+        valued_rap_spike = self.config.projected_detection.get("ValuedRAPSpike")
         projected_data = self.rolimon.projected_json.read_cached()
         projected = []
         for item_id in map(str, item_ids):
             item = self.rolimon.item_data.get(item_id) or {}
+            if rolimons_api.rap_spiked(item, projected_data.get(item_id), valued_rap_spike):
+                projected.append(item_id)
+                continue
             if not check_valued and item.get("rolimons_value", item.get("value")):
                 continue  # valued: priced by Rolimons ([Projected] Check Valued Items)
             rolimons_flag = item.get("projected")
@@ -2394,6 +2515,8 @@ class RobloxAPI:
                     "timestamp": result_timestamp,
                     "last_price": self.rolimon.item_data[item_id]["best_price"],
                     "average_gap": average_gap,
+                    # For [Projected] Valued RAP Spike, against today's RAP
+                    "typical_price": typical,
                     # Trade responses don't include it; the outbound checker
                     # needs it to re-scan items it's about to receive
                     "collectible_item_id": collectibleId,

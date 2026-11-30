@@ -237,10 +237,9 @@ class JsonHandler:
         with self.lock:
             data = self.read_data()
             for account in data["roblox_accounts"]:
-                if (
-                    account.get("cookie") == cookie
-                    and account.get("last_completed") != last_completed
-                ):
+                if account.get("cookie") != cookie:
+                    continue
+                if account.get("last_completed") != last_completed:
                     account["last_completed"] = last_completed
                     self.write_data(data)
                 return True

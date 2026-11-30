@@ -94,7 +94,10 @@ class FirefoxLogin:
                 verify_button.click()
                 return True
             except WebDriverException as e:
-                # Includes TimeoutException; keep waiting for the 2FA prompt
+                # Includes TimeoutException; keep waiting for the 2FA prompt,
+                # unless the browser was closed
+                if not self.is_open():
+                    raise ValueError("The browser was closed before logging in.") from e
                 log(f"[LOGIN] Error waiting for the 2-step verification box: {e}")
 
     def roblox_login(self, totp_secret):
@@ -164,6 +167,13 @@ class FirefoxLogin:
         finally:
             del self.browser.requests
 
+    def is_open(self):
+        """False once the user closed the browser window."""
+        try:
+            return bool(self.browser.window_handles)
+        except WebDriverException:
+            return False
+
     def fetch_cookie(self):
         timeout = 30
         attempts = 0
@@ -181,7 +191,39 @@ class FirefoxLogin:
 
     def stop(self):
         """Shut down the browser."""
-        self.browser.close()
+        try:
+            self.browser.quit()
+        except WebDriverException:
+            pass
+
+
+def run() -> int:
+    """
+    --browser-login, for the web page's Add account: opens Firefox on the
+    Roblox login page, fills in the 2FA code from TRADEBOT_2FA_SECRET, and
+    prints one line "BROWSER_LOGIN {"cookie"}" or {"error"} once logged in.
+    """
+    secret = os.environ.get("TRADEBOT_2FA_SECRET", "")
+    try:
+        firefox = FirefoxLogin()
+    except WebDriverException as e:
+        result = {
+            "error": "Couldn't open Firefox. Install Firefox, or paste the cookie instead. "
+            f"({str(e.msg or e).strip().splitlines()[0].split(';')[0].split(',')[0]})"
+        }
+    else:
+        try:
+            login = firefox.roblox_login(secret)
+            if login:
+                result = {"cookie": login[0]}
+            else:
+                result = {"error": "Couldn't read the login. Try again, or paste the cookie instead."}
+        except ValueError as e:
+            result = {"error": str(e)}
+        finally:
+            firefox.stop()
+    print("BROWSER_LOGIN " + json.dumps(result), flush=True)
+    return 0
 
 
 dh_pem = """

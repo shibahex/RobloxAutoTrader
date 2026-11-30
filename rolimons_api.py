@@ -35,6 +35,25 @@ def price_far_from_rap(item: dict, limit) -> bool:
     return difference / rap >= limit if limit < 1 else difference >= limit
 
 
+def rap_spiked(item: dict, entry: dict | None, limit) -> bool:
+    """
+    [Projected] Valued RAP Spike: a valued item whose RAP is at least this
+    far above its typical price (the middle daily price of the last 90 days,
+    saved by the scan). Between 0 and 1 = a share of RAP (0.5 = 50%),
+    otherwise Robux. None = off. Uses today's RAP, so a spike counts before
+    the item is scanned again.
+    """
+    if not isinstance(limit, (int, float)) or isinstance(limit, bool) or not limit:
+        return False
+    if not item.get("rolimons_value", item.get("value")):
+        return False
+    typical, rap = (entry or {}).get("typical_price"), item.get("rap")
+    if not typical or not rap or rap <= 0:
+        return False
+    difference, limit = rap - typical, abs(limit)
+    return difference / rap >= limit if limit < 1 else difference >= limit
+
+
 class Item:
     def __init__(
         self,
@@ -285,6 +304,14 @@ class RolimonAPI:
             if str(asset_id) in projected_ids:
                 recently_scanned = is_recently_scanned(projected_data, asset_id)
                 price_change = big_price_change(asset_id, projected_data)
+                # Scanned before typical prices were saved: Valued RAP Spike needs one
+                item = self.item_data[asset_id]
+                if (
+                    valued_rap_spike
+                    and item.get("rolimons_value", item.get("value"))
+                    and "typical_price" not in projected_data[str(asset_id)]
+                ):
+                    return True
 
                 # print(f"recently scanned: {recently_scanned} (should be true) big price change (should be false): {price_change}")
 
@@ -307,6 +334,7 @@ class RolimonAPI:
         rap_algo_for_valued = self.config.trading["Rap_Algo_For_Valued"]
         check_valued = self.config.projected_detection.get("Check_Valued_Items", False)
         min_price_difference = self.config.projected_detection.get("MinPriceDifference")
+        valued_rap_spike = self.config.projected_detection.get("ValuedRAPSpike")
         for item in inventory:
             asset_id = inventory[item]["item_id"]
             if asset_id not in self.item_data:
@@ -373,6 +401,11 @@ class RolimonAPI:
             # Lowest price far from RAP (RAP items only)
             if not is_projected and price_far_from_rap(
                 self.item_data[asset_id], min_price_difference
+            ):
+                is_projected = True
+            # RAP pushed far above its usual price (valued items only)
+            if not is_projected and rap_spiked(
+                self.item_data[asset_id], projected_entry, valued_rap_spike
             ):
                 is_projected = True
 

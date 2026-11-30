@@ -19,6 +19,7 @@ from handler.handle_discord import DiscordHandler
 from handler import exceptions_types
 from handler.handle_trade_ads import TradeAdPoster, recent_ads
 from handler.trade_partners import (
+    SECONDS_PER_DAY,
     AdMemory,
     Claims,
     Handoff,
@@ -46,6 +47,10 @@ from handler import update_check
 """
 
 
+# Started by the web page (tradebot-site): trade right away, no menu, never
+# wait for Enter (nobody is at the keyboard)
+HEADLESS = "--trade" in sys.argv
+
 # Traders waiting with their inventory loaded; owner scans pause above this
 MAX_QUEUED_TRADERS = 20
 # How often Rolimons' recent trade ads are read for new traders
@@ -54,6 +59,15 @@ AD_SCRAPE_SECONDS = 60
 HANDOFF_BATCH = 20
 # [Mass Sender] Only Mass Send: how long an account waits once it's done
 MASS_DONE_PAUSE_HOURS = 1
+# Roblox's trade limit: this many trades (counters don't count) per 24 hour
+# window, the window starting at the first trade after the last one ran out.
+# A refused account waits until its window ends, plus a minute.
+TRADE_LIMIT = 100
+LIMIT_MARGIN_SECONDS = 60
+# When the send history can't say when the limit lifts (trades sent outside
+# the bot, or still refused once the window ended), try again after these,
+# longer each refusal in a row (the last repeats); a sent trade starts over.
+LIMIT_RETRY_HOURS = (5 / 60, 0.5, 1, 2)
 # [Trade Partners] Compare Traders: a waiting trade older than this is dropped
 COMPARE_MAX_SECONDS = 1800
 # A paused account checks again this often (the pause can be cleared by hand)
@@ -579,14 +593,41 @@ class Doggo:
             )
             return results
         except exceptions_types.TradeLimit:
-            log(f"[INBOUND] {account.username} hit the daily trade limit while countering")
-            if not account.config.debug["ignore_limit"]:
-                self.json.add_ratelimit_timestamp(account.cookies[".ROBLOSECURITY"])
+            # Counters don't count toward Roblox's daily limit, so this doesn't
+            # pause the account: countering just tries again next check
+            log(
+                f"[INBOUND] Roblox refused {account.username}'s counters for now, "
+                f"trying again in {account.config.inbounds['Check_Every_Minutes']:g} min"
+            )
         except exceptions_types.CookieInvalid as e:
             self.disable_account(account, e)
         except exceptions_types.TradebotError as e:
             log(f"[INBOUND] Check failed for {account.username}: {e}", severityNum=2)
         return None
+
+    @staticmethod
+    def limit_window(account) -> tuple[float, int] | None:
+        """(when the account's trade limit window started, trades in it), or None."""
+        partners = getattr(account, "partners", None)
+        return partners.limit_window() if partners is not None else None
+
+    def limit_wait(self, account) -> tuple[float, str]:
+        """
+        Seconds to wait after Roblox refused a trade for the limit, and why:
+        until the window ends when the history shows it's full, otherwise
+        the next of LIMIT_RETRY_HOURS.
+        """
+        window = self.limit_window(account)
+        if window and window[1] >= TRADE_LIMIT:
+            start, count = window
+            account.limit_refusals = 0
+            seconds = start + SECONDS_PER_DAY + LIMIT_MARGIN_SECONDS - time.time()
+            return max(seconds, LIMIT_MARGIN_SECONDS), f"{count} trades since {clock(datetime.fromtimestamp(start))}"
+        refusals = getattr(account, "limit_refusals", 0)
+        account.limit_refusals = refusals + 1
+        hours = LIMIT_RETRY_HOURS[min(refusals, len(LIMIT_RETRY_HOURS) - 1)]
+        sent = f"{window[1]} trades since {clock(datetime.fromtimestamp(window[0]))}" if window else "no trades in its window"
+        return hours * 3600, f"{sent}, so not sure when it lifts"
 
     def counter_trade_thread(self, roblox_accounts):
         """Checks every account's inbound trades every Check Inbounds Every Minutes."""
@@ -595,6 +636,7 @@ class Doggo:
             for account in roblox_accounts:
                 if self.is_disabled(account):
                     continue
+                account.reload_config_if_changed()
                 interval = account.config.inbounds["Check_Every_Minutes"] * 60
                 if time.time() - account.counter_timer < interval:
                     continue
@@ -667,6 +709,9 @@ class Doggo:
         else:
             reason = "None of your enabled accounts could log in (cookie expired?)."
             hint = "Use option 1 (Firefox) or 2 (Manual) to add the account again."
+        if HEADLESS:
+            log(f"[BOT] {reason} Add or turn on an account in the web page.", severityNum=3)
+            return
         self.cli.print_error(f"{reason}\nOpening the Account Manager: {hint}")
         input("Press enter to continue.")
         AccountManager().main()
@@ -696,6 +741,9 @@ class Doggo:
             self.start_thread(f"Trading ({account.username})", self.account_thread, account)
         while any(not self.is_disabled(a) for a in roblox_accounts):
             time.sleep(5)
+        if HEADLESS:
+            log("[BOT] Every account is disabled (expired cookies?). Stopping.", severityNum=3)
+            return
         input("Every account is disabled (expired cookies?). Press enter to go back.")
 
     def account_thread(self, account):
@@ -742,6 +790,8 @@ class Doggo:
             current_account.last_generated_csrf_timer = time.time()
 
         current_account.last_sent_trade = time.time()
+        # Settings saved while the bot runs (the web page) apply from here
+        current_account.reload_config_if_changed()
 
         try:
             current_account.refresh_self_inventory()
@@ -795,10 +845,13 @@ class Doggo:
             )
 
         # [Mass Sender] goes first, then normal trading
-        if current_account.config.mass_sender.get("Enabled"):
+        mass_settings = current_account.config.mass_sender
+        if mass_settings.get("Enabled"):
             if self.mass_send(current_account) != "done":
                 return True
-            if current_account.config.mass_sender.get("Only_Mass_Send"):
+            # Send To = Queue mass sends while trading normally, unless it
+            # has nothing to give
+            if mass_settings.get("Only_Mass_Send") and not self.queue_mass(current_account):
                 # Nothing left to mass send: wait for owners to come up again
                 log(
                     f"[MASS] {current_account.username} is done mass sending (Only Mass Send "
@@ -899,14 +952,16 @@ class Doggo:
                     self.claims.release(trader, account.account_id)
                     continue
 
+                # [Mass Sender] Send To = Queue: try its trade on everyone first
+                mass = self.queue_mass(account)
                 try:
                     if compare <= 1:
                         result = self.trade_with(
-                            account, trader, account_inventory, trader_inventory
+                            account, trader, account_inventory, trader_inventory, mass
                         )
                     else:
                         result = self.prepare_trade(
-                            account, trader, account_inventory, trader_inventory
+                            account, trader, account_inventory, trader_inventory, mass
                         )
                         if not isinstance(result, str):
                             waiting.append(result)
@@ -943,29 +998,26 @@ class Doggo:
 
     def mass_send(self, account) -> str:
         """
-        [Mass Sender]: sends a trade to every owner of the Always Receive
-        items, made with the Mass Sender's gains. Carries on where it stopped
+        [Mass Sender]: sends a trade to every owner of the target items
+        (mass_targets), made with the Mass Sender's gains. Send To = Queue
+        sends while trading normally instead (queue_mass). Carries on where it stopped
         (across rounds and restarts); an item whose owners all had a trade
         waits Resend After Days. Returns "done", "stop" or "next_account".
         """
         settings = account.config.mass_sender
-        give = None
-        if settings["Always_Send"]:
-            give = {
-                key
-                for key, item in (account.account_inventory or {}).items()
-                if item_number(item["item_id"]) in settings["Always_Send"]
-            }
-            if not give:
-                log(
-                    f"[MASS] {account.username} has none of the Always Send items "
-                    "(or they're filtered out), skipping the Mass Sender",
-                    severityNum=2,
-                )
-                return "done"
+        give = self.mass_give(account)
+        if settings["Always_Send"] and not give:
+            log(
+                f"[MASS] {account.username} has none of the Always Send items "
+                "(or they're filtered out), skipping the Mass Sender",
+                severityNum=2,
+            )
+            return "done"
+        if settings.get("Send_To") == "queue":
+            return "done"  # sent while trading normally (queue_mass)
 
         memory = account.mass_owner_pages()
-        for target in settings["Always_Receive"]:
+        for target in self.mass_targets(settings):
             item = self.rolimons.item_data.get(f"1:{target}") or self.rolimons.item_data.get(
                 f"2:{target}"
             )
@@ -999,6 +1051,59 @@ class Doggo:
                     sent += result == "sent"
             log(f"[MASS] {name}: done, sent {sent} trades to {tried} owners")
         return "done"
+
+    def mass_give(self, account) -> set | None:
+        """
+        [Mass Sender] Always Send: the keys of this account's copies, one of
+        which every mass trade gives. None = Always Send isn't set (any item).
+        """
+        always_send = account.config.mass_sender["Always_Send"]
+        if not always_send:
+            return None
+        return {
+            key
+            for key, item in (account.account_inventory or {}).items()
+            if item_number(item["item_id"]) in always_send
+        }
+
+    def mass_targets(self, settings) -> list:
+        """
+        The items whose owners get mass trades: Always Receive, or with Send
+        To = Value Range every valued item worth Min-Max Target Value (most
+        valuable first).
+        """
+        if settings.get("Send_To") != "value_range":
+            return settings["Always_Receive"]
+        low = settings.get("Min_Target_Value")
+        high = settings.get("Max_Target_Value")
+        in_range = [
+            item
+            for item in self.rolimons.item_data.values()
+            if (value := item.get("rolimons_value", item.get("value")))
+            and (low is None or value >= low)
+            and (high is None or value <= high)
+        ]
+        in_range.sort(key=lambda item: item.get("rolimons_value", item.get("value")), reverse=True)
+        return list(dict.fromkeys(item_number(item["item_id"]) for item in in_range))
+
+    def queue_mass(self, account) -> dict | None:
+        """
+        [Mass Sender] Send To = Queue: the mass trade to try on each trader in
+        the normal queue (it gives an Always Send item), or None.
+        """
+        settings = account.config.mass_sender
+        if not (settings.get("Enabled") and settings.get("Send_To") == "queue"):
+            return None
+        give = self.mass_give(account)
+        if not give:
+            return None
+        return {
+            "wanted": None,
+            "give": give,
+            "queue": True,
+            # Only Mass Send: no normal trade when the mass one doesn't pass
+            "only": settings.get("Only_Mass_Send", False),
+        }
 
     def mass_trade_owner(self, account, owner, target, give) -> str:
         """One [Mass Sender] trade to an owner of `target`. Returns like trade_with."""
@@ -1066,6 +1171,24 @@ class Doggo:
         Generates the trade trade_with would send. Returns it with what's
         needed to send it, or "no_trade" / "skipped".
         """
+        if mass and mass.get("queue"):
+            # [Mass Sender] Send To = Queue: the mass trade first, then a
+            # normal one (unless Only Mass Send)
+            info = account.trader_info.get(trader)
+            prepared = self.prepare_trade(
+                account, trader, account_inventory, trader_inventory,
+                {"wanted": None, "give": mass["give"]},
+            )
+            if prepared != "no_trade" or mass["only"]:
+                return prepared
+            if info is not None:
+                account.trader_info[trader] = info
+            return self.prepare_trade(account, trader, account_inventory, trader_inventory)
+        if not mass:
+            # [Mass Sender] Keep For Mass Trades: normal trades never give them
+            account_inventory = account.normal_inventory(account_inventory)
+            if not account_inventory:
+                return "no_trade"
         maker = account.mass_maker if mass else account.trade_maker
         wanted = mass["wanted"] if mass else None
         give = mass.get("give") if mass else None
@@ -1247,8 +1370,10 @@ class Doggo:
                 if account.config.debug["ignore_limit"]:
                     log(f"[TRADING] {account.username} hit its daily trade limit (Ignore trade limit is on, continuing)")
                     return "skipped"
-                log(f"[TRADING] {account.username} hit its daily trade limit")
-                self.json.add_ratelimit_timestamp(account.cookies[".ROBLOSECURITY"])
+                seconds, why = self.limit_wait(account)
+                account.limit_hit = True
+                log(f"[TRADING] {account.username} hit the trade limit ({why}), trying again in {seconds / 60:.0f} min")
+                self.json.add_ratelimit_timestamp(account.cookies[".ROBLOSECURITY"], hours=seconds / 3600)
                 return "stop"
             except exceptions_types.ItemsUnavailable as e:
                 log(f"[TRADING] Some items in the trade are gone, reloading inventory: {e}")
@@ -1289,6 +1414,10 @@ class Doggo:
                 return "skipped"
 
         account.last_sent_trade = time.time()
+        if getattr(account, "limit_hit", False):
+            log(f"[TRADING] {account.username} is sending again after the trade limit")
+            account.limit_hit = False
+            account.limit_refusals = 0
         self.handoff.drop(trader)
         if mass:
             account.remember_mass_trade(generated_trade.get("trade_id"))
@@ -1414,9 +1543,33 @@ if __name__ == "__main__":
     if "--version" in sys.argv:
         print(full_version())
         sys.exit(0)
+    # The web page's config tester: example trades, nothing sent
+    if "--sample-trades" in sys.argv:
+        from handler import sample_trades
+
+        sys.exit(sample_trades.run(sys.argv[sys.argv.index("--sample-trades") + 1:]))
+    # The web page's hand-made trades: options to pick from, and sending one
+    # The web page's per-account settings
+    if "--account-settings" in sys.argv:
+        from handler import account_page
+
+        sys.exit(account_page.run(sys.argv[sys.argv.index("--account-settings") + 1:]))
+    # The web page's Add account: log in with Firefox
+    if "--browser-login" in sys.argv:
+        from handler import handle_login
+
+        sys.exit(handle_login.run())
+    for flag in ("--trade-options", "--send-trade"):
+        if flag in sys.argv:
+            from handler import manual_trades
+
+            sys.exit(manual_trades.run(flag, sys.argv[sys.argv.index(flag) + 1:]))
     try:
         doggo = Doggo()
-        doggo.main()
+        if HEADLESS:
+            doggo.start_trader()
+        else:
+            doggo.main()
 
     except KeyboardInterrupt:
         log("[BOT] Stopped")
@@ -1424,7 +1577,8 @@ if __name__ == "__main__":
     except Exception as e:
         tb = traceback.format_exc()  # Capture the full traceback
         log(f"[BOT] Crashed: {e}\n{tb}", severityNum=4)
-        input("Press enter to exit.")
+        if not HEADLESS:
+            input("Press enter to exit.")
 
     finally:
         sys.exit()

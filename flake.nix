@@ -17,7 +17,11 @@
       in
       {
         devShells.default = pkgs.mkShell {
-          buildInputs = [ pythonEnv ];
+          buildInputs = [
+            pythonEnv
+            # Add account's browser login (handler/handle_login.py, Selenium)
+            pkgs.firefox
+          ];
 
           shellHook = ''
             # Create virtual environment if it doesn't exist

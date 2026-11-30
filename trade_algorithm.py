@@ -601,9 +601,20 @@ class TradePicker:
         # Outbound Variety count -> [rank, order, trade, ties]
         self.best = {}
         self.avoided = Counter()
+        # keep > 0: also a random sample of this many passing trades
+        # (TradeMaker.keep_trades, for the web page's trade options)
+        self.keep = 0
+        self.kept = []
 
     def add(self, trade):
         self.passed += 1
+        if self.keep:
+            if len(self.kept) < self.keep:
+                self.kept.append(trade)
+            else:
+                slot = random.randrange(self.passed)
+                if slot < self.keep:
+                    self.kept[slot] = trade
         reuse = (
             sum(self.offered.get(uaid, 0) for uaid in trade["self_side"])
             if self.variety
@@ -877,6 +888,9 @@ class TradeMaker:
             signature=signature,
             key_first=key_first,
         )
+
+        picker.keep = getattr(self, "keep_trades", 0)
+        self.last_picker = picker
 
         def pick_trade():
             trade = picker.pick()

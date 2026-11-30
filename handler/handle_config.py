@@ -178,6 +178,7 @@ def _layout():
             "Minimum Graph Difference": "Max Price Drop",
             "Prioritize Sending Projecteds": "Prioritize Sending Projecteds",
             "MinPriceDifference": "Min Price Difference",
+            "Valued RAP Spike": "Valued RAP Spike",
         },
         ("Inbound Settings", "Inbounds"): {
             **gains,
@@ -189,6 +190,8 @@ def _layout():
             "Counter Trades": "Counter",
             "Dont Counter Wins": "Skip Countering Wins",
             "Decline If No Counter": "Decline If No Counter",
+            "Never Decline": "Never Decline",
+            "Max Robux To Pay": "Max Robux To Pay",
             "Lower Profit If No Counter": "Lower Profit If No Counter",
             "Lowest Profit Percent": "Lowest Profit Percent",
             "Maximum Amount of Duplicate Items": "Max Duplicates Owned",
@@ -205,6 +208,11 @@ def _layout():
             "Always Receive": "Always Receive",
             "Always send": "Always Send",
             "Resend After Days": "Resend After Days",
+            "Send To": "Send To",
+            "Min Target Value": "Min Target Value",
+            "Max Target Value": "Max Target Value",
+            "Config File": "Config File",
+            "Keep For Mass Trades": "Keep For Mass Trades",
         },
         ("Outbound Settings", "Outbounds"): {
             "Outbound Minimum Gain Offset to Cancel": "Overall And RAP Cancel Offset",
@@ -237,11 +245,18 @@ NEW_NAMES = {(s.lower(), o.lower()): new for (s, o), new in LAYOUT.items()}
 
 
 class ConfigHandler:
-    def __init__(self, filename="config.cfg"):
+    # [Mass Sender] Send To: what's written in the config -> what the bot uses
+    MASS_SEND_TO = {"owners": "owners", "queue": "queue", "value range": "value_range"}
+
+    def __init__(self, filename="config.cfg", overlay=None):
+        """
+        overlay: another config file read over this one, so its settings
+        win ([Mass Sender] Config File). It only needs the lines it changes.
+        """
         if os.path.basename(filename) == "config.cfg":
             create_config(filename, os.path.join(os.path.dirname(filename), DEFAULT_CONFIG))
         self.config = configparser.ConfigParser()
-        self.config.read(filename)
+        self.config.read([filename, overlay] if overlay else filename)
         self.use_new_names()
         # "[Section] Option" of every setting that couldn't be read
         self.invalid_settings = []
@@ -860,6 +875,13 @@ class ConfigHandler:
                 "Inbound Settings", "Decline If No Counter"
             )
             is not False,
+            # Off unless set: no inbound is ever declined. Ones that don't
+            # pass are left (and counter loops just aren't countered)
+            "Never_Decline": self.get_boolean("Inbound Settings", "Never Decline") is True,
+            # Robux an inbound may ask from you; missing or None = 0
+            "Max_Robux_To_Pay": _positive_number(
+                self.get_float_default("Inbound Settings", "Max Robux To Pay", 0), 0
+            ),
             # Off unless set: accepting a trade can't be undone
             "Accept_Valid_Trades": bool(
                 self.get_boolean("Inbound Settings", "Accept Valid Trades")
@@ -951,6 +973,9 @@ class ConfigHandler:
             "MinPriceDifference": self.get_float(
                 "Projected Detection", "MinPriceDifference"
             ),
+            # Valued items whose RAP is this far above their typical price
+            # are projected, even with Check Valued Items off. None or missing = off
+            "ValuedRAPSpike": self.get_float("Projected Detection", "Valued RAP Spike"),
             # Valued items are priced by Rolimons, not sales: off (and missing)
             # = they're never treated as projected
             "Check_Valued_Items": self.get_boolean(
@@ -964,14 +989,23 @@ class ConfigHandler:
 
     def load_mass_sender(self):
         """
-        [Mass Sender]: before normal trades, send a trade to every owner of
-        the Always Receive items. Its profit settings replace [Profit] for
-        those trades (only the ones that are set, like [Inbounds]).
+        [Mass Sender]: trades that each give an Always Send item (when set),
+        sent to who Send To says. Its profit settings replace [Profit] for
+        those trades (only the ones that are set, like [Inbounds]), over
+        Config File's settings when that's set.
         """
         section = "Mass Sender"
 
         def invalid(option, why):
             self.invalid_settings.append(f"{self.shown(section, option)} ({why})")
+
+        def target_value(amount, option):
+            if amount == "Not Set":  # already reported
+                return None
+            if amount is not None and amount < 0:
+                invalid(option, "must be a number of Robux or None")
+                return None
+            return amount
 
         def item_ids(values, option):
             ids = []
@@ -987,8 +1021,30 @@ class ConfigHandler:
 
         enabled = self.get_boolean("Mass Sender", "Enable Mass Sending") is True
         targets = item_ids(self.get_list("Mass Sender", "Always Receive"), "Always Receive")
-        if enabled and not targets:
-            invalid("Always Receive", "Enabled = True needs at least one item ID")
+        always_send = item_ids(self.get_list("Mass Sender", "Always send"), "Always Send")
+        send_to = (self.get_string("Mass Sender", "Send To") or "Owners").strip().lower()
+        if send_to not in self.MASS_SEND_TO:
+            invalid("Send To", "must be Owners, Queue or Value Range")
+            send_to = "owners"
+        send_to = self.MASS_SEND_TO[send_to]
+        min_target = target_value(
+            self.get_float("Mass Sender", "Min Target Value"), "Min Target Value"
+        )
+        max_target = target_value(
+            self.get_float("Mass Sender", "Max Target Value"), "Max Target Value"
+        )
+        if enabled and send_to == "owners" and not targets:
+            invalid("Always Receive", "Send To = Owners needs at least one item ID")
+        if enabled and send_to == "queue" and not always_send:
+            invalid("Always Send", "Send To = Queue needs at least one item ID")
+        if enabled and send_to == "value_range" and min_target is None and max_target is None:
+            invalid("Min Target Value", "Send To = Value Range needs a Min or Max Target Value")
+        config_file = (self.get_string("Mass Sender", "Config File") or "").strip()
+        if config_file.lower() in ("", "none"):
+            config_file = None
+        elif not os.path.isfile(config_file):
+            invalid("Config File", f"{config_file} doesn't exist")
+            config_file = None
         resend = self.get_float_default("Mass Sender", "Resend After Days", 7)
         if resend == "Not Set":
             resend = 7
@@ -1003,10 +1059,20 @@ class ConfigHandler:
         return {
             "Enabled": enabled,
             "Always_Receive": targets,
-            "Always_Send": item_ids(self.get_list("Mass Sender", "Always send"), "Always Send"),
+            "Always_Send": always_send,
+            # owners (of Always Receive), queue (the normal trader queue) or
+            # value_range (owners of valued items worth Min-Max Target Value)
+            "Send_To": send_to,
+            "Min_Target_Value": min_target,
+            "Max_Target_Value": max_target,
+            # Read over the account's config for mass trades only
+            "Config_File": config_file,
             "Resend_After_Days": resend,
             # True = no normal trading after the Mass Sender is done
             "Only_Mass_Send": self.get_boolean("Mass Sender", "Only Mass Send") is True,
+            # True = only mass trades give the Always Send items (normal
+            # trades, counters and accepted inbounds never do)
+            "Keep_For_Mass": self.get_boolean("Mass Sender", "Keep For Mass Trades") is True,
             "Gains": gains,
         }
 

@@ -247,6 +247,23 @@ class PartnerHistory:
             if e.get("at", 0) >= cutoff and (e.get("priority") or not priority_only)
         )
 
+    def limit_window(self) -> tuple[float, int] | None:
+        """
+        Roblox's trade limit counts trades (not counters) in 24 hour windows:
+        a window starts at the first trade after the last one ran out, and
+        its count starts over at 0. Returns (when the current window started,
+        trades in it), or None when there's no window open.
+        """
+        times = sorted(e.get("at", 0) for e in self._entries() if e.get("source") != "counter")
+        start, count = None, 0
+        for at in times:
+            if start is None or at >= start + SECONDS_PER_DAY:
+                start, count = at, 0
+            count += 1
+        if start is None or self.clock() >= start + SECONDS_PER_DAY:
+            return None
+        return start, count
+
     def oldest_within(self, seconds) -> float | None:
         cutoff = self.clock() - seconds
         times = [e["at"] for e in self._entries() if e.get("at", 0) >= cutoff]
