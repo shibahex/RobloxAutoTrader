@@ -1,8 +1,8 @@
 # Builds the Windows .exe and the Linux binary, each with the web page's server,
-# and publishes them as a GitHub release. The web page's source (site/) is not on
-# this branch: it comes from the website branch. Runs when version.py changes on
-# main (e.g. merging a pull request that changes it), or when you press
-# "Run workflow" on the Actions tab.
+# and publishes them as a GitHub release. The web page has its own repo:
+# https://github.com/shibahex/tradebot-dashboard-rs (its main branch is built in).
+# Runs when version.py changes on main (e.g. merging a pull request that changes
+# it), or when you press "Run workflow" on the Actions tab.
 name: Build
 
 on:
@@ -28,7 +28,8 @@ env:
   PYTHON_VERSION: "3.12"
   PYINSTALLER_VERSION: "6.11.1"
   RUST_VERSION: "1.99.1"
-  SITE_BRANCH: website
+  DASHBOARD_REPO: shibahex/tradebot-dashboard-rs
+  DASHBOARD_REF: main
 
 jobs:
   # The web page (Rust -> WebAssembly), built once: both servers carry it inside
@@ -37,20 +38,20 @@ jobs:
     permissions:
       contents: read
     outputs:
-      site_commit: ${{ steps.site.outputs.commit }}
+      dashboard_commit: ${{ steps.site.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SITE_BRANCH }}
-          path: website
-          sparse-checkout: site
+          repository: ${{ env.DASHBOARD_REPO }}
+          ref: ${{ env.DASHBOARD_REF }}
+          path: dashboard
       # The servers below are built from this same commit
-      - name: Read the site's commit
+      - name: Read the dashboard's commit
         id: site
-        run: echo "commit=$(git -C website rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "commit=$(git -C dashboard rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-unknown-unknown
-      # wasm-bindgen must match the version in site/web/Cargo.toml
+      # wasm-bindgen must match the version in the dashboard's web/Cargo.toml
       - name: Install the page's build tools
         run: |
           get() {
@@ -70,14 +71,14 @@ jobs:
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
       - name: Build the page
-        working-directory: website/site/web
+        working-directory: dashboard/web
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
         run: trunk build --release --locked
       - uses: actions/upload-artifact@v4
         with:
           name: page
-          path: website/site/web/dist
+          path: dashboard/web/dist
           if-no-files-found: error
           retention-days: 1
 
@@ -100,14 +101,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.page.outputs.site_commit }}
-          path: website
-          sparse-checkout: site
+          repository: ${{ env.DASHBOARD_REPO }}
+          ref: ${{ needs.page.outputs.dashboard_commit }}
+          path: dashboard
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-          # Only the bot's, not the website branch's copy
+          # The bot's, next to the dashboard's folder
           cache-dependency-path: requirements.txt
       # jaraco.*: pkg_resources (used by selenium-wire) needs them at runtime,
       # and PyInstaller doesn't pick them up on its own on Windows
@@ -138,10 +139,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: page
-          path: website/site/web/dist
+          path: dashboard/web/dist
 
       - name: Build the web page's server
-        working-directory: website/site
+        working-directory: dashboard
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
           # Windows: no Visual C++ runtime to install
@@ -157,9 +158,9 @@ jobs:
           mkdir -p "$name/configs" "$name/docs"
           cp dist/TradebotRBX* "$name/"
           if [ "${{ matrix.platform }}" = windows ]; then
-            cp website/site/target/release/tradebot-site.exe "$name/"
+            cp dashboard/target/release/tradebot-site.exe "$name/"
           else
-            cp website/site/target/release/tradebot-site "$name/"
+            cp dashboard/target/release/tradebot-site "$name/"
           fi
           cp configs/*.cfg "$name/configs/"
           # Starting config (the repo's default); switch it with
