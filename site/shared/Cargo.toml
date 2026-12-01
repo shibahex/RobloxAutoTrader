@@ -1,8 +1,0 @@
-[package]
-name = "shared"
-edition.workspace = true
-version.workspace = true
-license.workspace = true
-
-[dependencies]
-serde.workspace = true

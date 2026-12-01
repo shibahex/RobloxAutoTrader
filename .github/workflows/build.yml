@@ -1,6 +1,8 @@
-# Builds the Windows .exe and the Linux binary, each with the web page's server
-# (site/), and publishes them as a GitHub release. Runs when version.py changes on main (e.g. merging a pull request that
-# changes it), or when you press "Run workflow" on the Actions tab.
+# Builds the Windows .exe and the Linux binary, each with the web page's server,
+# and publishes them as a GitHub release. The web page's source (site/) is not on
+# this branch: it comes from the website branch. Runs when version.py changes on
+# main (e.g. merging a pull request that changes it), or when you press
+# "Run workflow" on the Actions tab.
 name: Build
 
 on:
@@ -26,6 +28,7 @@ env:
   PYTHON_VERSION: "3.12"
   PYINSTALLER_VERSION: "6.11.1"
   RUST_VERSION: "1.99.1"
+  SITE_BRANCH: website
 
 jobs:
   # The web page (Rust -> WebAssembly), built once: both servers carry it inside
@@ -33,8 +36,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      site_commit: ${{ steps.site.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SITE_BRANCH }}
+          path: website
+          sparse-checkout: site
+      # The servers below are built from this same commit
+      - name: Read the site's commit
+        id: site
+        run: echo "commit=$(git -C website rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-unknown-unknown
       # wasm-bindgen must match the version in site/web/Cargo.toml
@@ -57,14 +70,14 @@ jobs:
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
       - name: Build the page
-        working-directory: site/web
+        working-directory: website/site/web
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
         run: trunk build --release --locked
       - uses: actions/upload-artifact@v4
         with:
           name: page
-          path: site/web/dist
+          path: website/site/web/dist
           if-no-files-found: error
           retention-days: 1
 
@@ -85,10 +98,17 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.page.outputs.site_commit }}
+          path: website
+          sparse-checkout: site
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          # Only the bot's, not the website branch's copy
+          cache-dependency-path: requirements.txt
       # jaraco.*: pkg_resources (used by selenium-wire) needs them at runtime,
       # and PyInstaller doesn't pick them up on its own on Windows
       - run: pip install -r requirements.txt "pyinstaller==${PYINSTALLER_VERSION}" jaraco.text jaraco.functools jaraco.context
@@ -118,10 +138,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: page
-          path: site/web/dist
+          path: website/site/web/dist
 
       - name: Build the web page's server
-        working-directory: site
+        working-directory: website/site
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
           # Windows: no Visual C++ runtime to install
@@ -137,9 +157,9 @@ jobs:
           mkdir -p "$name/configs" "$name/docs"
           cp dist/TradebotRBX* "$name/"
           if [ "${{ matrix.platform }}" = windows ]; then
-            cp site/target/release/tradebot-site.exe "$name/"
+            cp website/site/target/release/tradebot-site.exe "$name/"
           else
-            cp site/target/release/tradebot-site "$name/"
+            cp website/site/target/release/tradebot-site "$name/"
           fi
           cp configs/*.cfg "$name/configs/"
           # Starting config (the repo's default); switch it with
