@@ -7,7 +7,7 @@ publish them as a release.
 import importlib.util
 import sys
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 # "BETA", or "" for a stable release
 STAGE = ""
 
