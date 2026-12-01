@@ -5,11 +5,9 @@
 https://discord.gg/aR7pYBcqHn - The Discord Server for this program!
 
 A roblox trading bot, automates roblox's player-to-player trading system. It scrapes trading websites to get values of items then can generate winning trades and mass send them to other roblox users.
->    [!WARNING]
->  This bot is for eductional purposes and my first big python project, I would rewrite most of the complex functions and handle errors if I invested more time into this bot.
-<img width="..." height="276" alt="trade1" src="https://github.com/user-attachments/assets/f5941354-2576-4cb3-ad4f-28abeb5889b5" />
-
-<img width="..." height="276" alt="trade2" src="https://github.com/user-attachments/assets/a3427f47-f6b8-4f1b-b9da-95e47fcabf04" />
+>    [!NOTE]
+>  New dashboard for managing the configs and the bot.
+<img width="2880" height="2200" alt="accounts" src="https://github.com/user-attachments/assets/0eca857f-ca79-41cb-adf7-a485fd79e861" />
 
 This bot used to be a paid service that im releasing, because I dont intend on updating or rewriting the code.
 # Features
@@ -57,9 +55,6 @@ pip install -r requirements.txt
 ```bash
 python main.py
 ```
-
-### Web page
-Releases come with `tradebot-site` (`tradebot-site.exe` on Windows). Run it from the bot's folder and it opens a page for running the bot. From a clone, build it first: [site/README.md](site/README.md).
 
 ### Updating
 The main menu tells you when a new version is out, and how to get it. From a clone:
