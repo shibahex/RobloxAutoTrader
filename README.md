@@ -6,8 +6,8 @@ https://discord.gg/aR7pYBcqHn - The Discord Server for this program!
 
 A roblox trading bot, automates roblox's player-to-player trading system. It scrapes trading websites to get values of items then can generate winning trades and mass send them to other roblox users.
 >    [!NOTE]
->  New dashboard for managing the configs and the bot.
-<img width="2880" height="2200" alt="accounts" src="https://github.com/user-attachments/assets/0eca857f-ca79-41cb-adf7-a485fd79e861" />
+>  New dashboard for managing the configs and the bot. 
+<img width="2880" height="2200" alt="accounts" src="https://github.com/user-attachments/assets/c9d4c258-182d-4133-891e-2d26e327f23e" />
 
 This bot used to be a paid service that im releasing, because I dont intend on updating or rewriting the code.
 # Features
