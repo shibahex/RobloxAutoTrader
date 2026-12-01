@@ -565,7 +565,7 @@ fn Pick(f: Field, options: Vec<PickOption>) -> impl IntoView {
                 }>
                     <option value="" selected=true>"Add another rule…"</option>
                     {options.with_value(|o| o.iter().map(|o| view! {
-                        <option value=o.name.clone()>{format!("{} — {}", o.name, o.help)}</option>
+                        <option value=o.name.clone()>{format!("{}: {}", o.name, o.help)}</option>
                     }).collect_view())}
                 </select>
                 <Show when=move || { parts().1.len() > 1 }>

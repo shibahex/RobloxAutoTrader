@@ -18,6 +18,8 @@ site/
 
 ## Run it
 
+Releases come with it: run `tradebot-site` from the bot's folder. From source:
+
 ```sh
 nix develop
 ./build.sh
@@ -138,7 +140,6 @@ from your browser directly; the local server does it for the page.
 - The server checks types (numbers, on/off, choices), but some rules only
   the bot knows ("must be a whole number"). A `--check-config` flag in the
   bot would let the server ask it.
-- Not in the release build yet (`.github/workflows/build.yml`).
 
 Montserrat (`web/fonts/`) is under the SIL Open Font License, see
 `web/fonts/OFL.txt`.

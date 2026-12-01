@@ -1,5 +1,5 @@
-# Builds the Windows .exe and the Linux binary, and publishes them as a GitHub
-# release. Runs when version.py changes on main (e.g. merging a pull request that
+# Builds the Windows .exe and the Linux binary, each with the web page's server
+# (site/), and publishes them as a GitHub release. Runs when version.py changes on main (e.g. merging a pull request that
 # changes it), or when you press "Run workflow" on the Actions tab.
 name: Build
 
@@ -25,9 +25,51 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   PYINSTALLER_VERSION: "6.11.1"
+  RUST_VERSION: "1.99.1"
 
 jobs:
+  # The web page (Rust -> WebAssembly), built once: both servers carry it inside
+  page:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-unknown-unknown
+      # wasm-bindgen must match the version in site/web/Cargo.toml
+      - name: Install the page's build tools
+        run: |
+          get() {
+            curl -fsSL --retry 3 -o tool.tar.gz "$1"
+            echo "$2  tool.tar.gz" | sha256sum -c -
+            tar -xzf tool.tar.gz -C "$RUNNER_TEMP/tools" "${@:3}"
+            rm tool.tar.gz
+          }
+          mkdir -p "$RUNNER_TEMP/tools"
+          gh=https://github.com
+          get $gh/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz \
+            f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+          get $gh/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f --strip-components=1
+          get $gh/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz \
+            2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 --strip-components=1
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Build the page
+        working-directory: site/web
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+        run: trunk build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: page
+          path: site/web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: page
     strategy:
       fail-fast: false
       matrix:
@@ -73,12 +115,32 @@ jobs:
           fi
           echo "$out"
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: page
+          path: site/web/dist
+
+      - name: Build the web page's server
+        working-directory: site
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+          # Windows: no Visual C++ runtime to install
+          RUSTFLAGS: ${{ matrix.platform == 'windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --release --locked -p tradebot-site
+
       - name: Package
         id: package
         run: |
           name="TradebotRBX-${{ steps.version.outputs.tag }}-${{ matrix.platform }}"
           mkdir -p "$name/configs" "$name/docs"
           cp dist/TradebotRBX* "$name/"
+          if [ "${{ matrix.platform }}" = windows ]; then
+            cp site/target/release/tradebot-site.exe "$name/"
+          else
+            cp site/target/release/tradebot-site "$name/"
+          fi
           cp configs/*.cfg "$name/configs/"
           # Starting config (the repo's default); switch it with
           # Config Manager > Change Config
@@ -98,9 +160,28 @@ jobs:
             echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
+      # In a copy: the bot and the page make files where they run
+      - name: Check the web page works
+        run: |
+          cp -r "TradebotRBX-${{ steps.version.outputs.tag }}-${{ matrix.platform }}" check
+          cd check
+          ./tradebot-site --no-open --port 7990 > site.log 2>&1 &
+          trap 'kill $! 2>/dev/null || true' EXIT
+          url=http://127.0.0.1:7990
+          if ! curl -fsS --retry 20 --retry-delay 1 --retry-all-errors -o page.html "$url/"; then
+            cat site.log
+            exit 1
+          fi
+          wasm=$(grep -oE '[A-Za-z0-9_-]+\.wasm' page.html | head -n 1)
+          curl -fsS -o page.wasm "$url/$wasm"
+          [ "$(wc -c < page.wasm)" -gt 500000 ]
+          # It finds the bot next to it: no "problem" in the bot's status
+          curl -fsS "$url/api/bot" | tee bot.json
+          grep -q '"problem":null' bot.json
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
+          name: release-${{ matrix.platform }}
           path: ${{ steps.package.outputs.file }}
           if-no-files-found: error
 
@@ -115,6 +196,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release
           merge-multiple: true
       - name: Publish

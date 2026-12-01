@@ -25,6 +25,21 @@ def restore_child_library_path(environ=os.environ, frozen=None):
         environ.pop("LD_LIBRARY_PATH", None)
 
 
+def use_requested_output_encoding(environ=os.environ, frozen=None):
+    """
+    The packaged build ignores PYTHONIOENCODING, which the web page sets to read
+    the bot's output. Without it, Windows can't print some item names.
+    """
+    if frozen is None:
+        frozen = getattr(sys, "frozen", False)
+    encoding = environ.get("PYTHONIOENCODING")
+    if not frozen or not encoding:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding=encoding, errors="replace")
+
+
 def hide_library_warnings():
     # selenium-wire still uses pkg_resources; the warning isn't ours to fix
     warnings.filterwarnings(
@@ -33,4 +48,5 @@ def hide_library_warnings():
 
 
 restore_child_library_path()
+use_requested_output_encoding()
 hide_library_warnings()

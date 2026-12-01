@@ -10,7 +10,7 @@ use crate::charts::{Bar, StackedBars};
 use crate::ui::{load_accounts, num, signed, AccountChip, People};
 
 fn rate(t: &TradeStats) -> String {
-    t.accept_rate().map(|r| format!("{:.1}%", r * 100.0)).unwrap_or_else(|| "–".into())
+    t.accept_rate().map(|r| format!("{:.1}%", r * 100.0)).unwrap_or_else(|| "-".into())
 }
 
 #[component]
@@ -149,10 +149,10 @@ pub fn StatsPage() -> impl IntoView {
                                 }).collect_view()}
                                 <tr>
                                     <th scope="row">"Incoming trades"</th>
-                                    <td>"–"</td>
+                                    <td>"-"</td>
                                     <td>{inbound.accepted}</td>
-                                    <td>"–"</td>
-                                    <td>"–"</td>
+                                    <td>"-"</td>
+                                    <td>"-"</td>
                                     <td class:up={inbound.profit > 0}>{signed(inbound.profit)}</td>
                                 </tr>
                                 <tr class="total">

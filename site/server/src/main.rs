@@ -16,6 +16,7 @@ mod manage;
 mod mass;
 mod meta;
 mod presets;
+mod procs;
 mod stats;
 mod trades;
 
@@ -1076,7 +1077,9 @@ fn guess_bot_dir() -> PathBuf {
 #[tokio::main]
 async fn main() {
     let args = args();
-    let bot_dir = args.bot_dir.canonicalize().unwrap_or(args.bot_dir);
+    // Windows' canonicalize gives \\?\ paths, which other programs trip over
+    let full = if cfg!(windows) { std::path::absolute(&args.bot_dir) } else { args.bot_dir.canonicalize() };
+    let bot_dir = full.unwrap_or(args.bot_dir);
 
     // The first free port from --port up
     let mut listener = None;

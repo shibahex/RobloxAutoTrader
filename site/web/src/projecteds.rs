@@ -73,7 +73,7 @@ pub fn ProjectedsPage() -> impl IntoView {
                                         {list.into_iter().take(shown).map(|i| view! {
                                             <tr>
                                                 <td class="item-cell"><Thumb url=i.item.thumb.clone()/><span>{i.item.name.clone()}</span></td>
-                                                <td>{i.item.rolimons_value.map(num).unwrap_or_else(|| "–".into())}</td>
+                                                <td>{i.item.rolimons_value.map(num).unwrap_or_else(|| "-".into())}</td>
                                                 <td>{num(i.item.rap)}</td>
                                                 <td class="muted">{match (i.rolimons, i.scanned) {
                                                     (true, true) => "Rolimons, bot's scan",

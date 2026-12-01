@@ -156,7 +156,7 @@ fn PlayerHistory(chart: PlayerChart) -> impl IntoView {
             // Roblox's live presence; Rolimons' last activity is only as fresh
             // as its last scan of them, so it's a side note
             <div class="tile"><span>"On Roblox now"</span>
-                <b class:up={chart.presence.as_deref().is_some_and(|p| p != "Offline")}>{chart.presence.clone().unwrap_or_else(|| "–".into())}</b>
+                <b class:up={chart.presence.as_deref().is_some_and(|p| p != "Offline")}>{chart.presence.clone().unwrap_or_else(|| "-".into())}</b>
                 <small>{match chart.last_online {
                     Some(t) => format!("Rolimons saw activity {} (can be days behind)", ago(Some(t))),
                     None => "Offline also shows for people who hide it".into(),

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shared::{BotState, BotStatus};
 
+use crate::procs;
+
 /// Lines of output kept.
 const KEEP_LINES: usize = 300;
 /// How long a stop waits for the bot to exit by itself before killing it.
@@ -172,8 +174,9 @@ impl Bot {
         {
             let output = self.output.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    let line = plain(&line);
+                // Not lines(): it stops at the first bytes that aren't UTF-8
+                for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                    let line = plain(&String::from_utf8_lossy(&line));
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -216,8 +219,7 @@ impl Bot {
                 return Ok(());
             };
             if started.elapsed() > STOP_WAIT {
-                let _ = child.kill();
-                let _ = child.wait();
+                procs::kill_all(child);
                 run.child = None;
                 run.stopping = false;
                 return Ok(());
@@ -256,5 +258,7 @@ fn interrupt(child: &mut Child) {
 #[cfg(not(unix))]
 fn interrupt(child: &mut Child) {
     // Windows has no Ctrl+C for another process's console here: stop it now
-    let _ = child.kill();
+    if !procs::kill_inner(child) {
+        procs::kill_all(child);
+    }
 }

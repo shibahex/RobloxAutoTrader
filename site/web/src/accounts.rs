@@ -201,8 +201,8 @@ fn AccountCard(
             </div>
 
             <dl class="worth">
-                <div><dt>"Value"</dt><dd>{move || profile().value.map(format_value).unwrap_or_else(|| "–".into())}</dd></div>
-                <div><dt>"RAP"</dt><dd>{move || profile().rap.map(format_value).unwrap_or_else(|| "–".into())}</dd></div>
+                <div><dt>"Value"</dt><dd>{move || profile().value.map(format_value).unwrap_or_else(|| "-".into())}</dd></div>
+                <div><dt>"RAP"</dt><dd>{move || profile().rap.map(format_value).unwrap_or_else(|| "-".into())}</dd></div>
             </dl>
 
             <div class="week">

@@ -20,6 +20,7 @@ This bot used to be a paid service that im releasing, because I dont intend on u
 - Auto Account Setup: Can login through the browser and the bot will automatically take your cookie.
 - Clear Config Errors: A setting with a typo stops the bot at startup and tells you which one
 - Prebuilt Downloads: Windows .exe and Linux binary with every release
+- Web Page: Run the bot, change settings and see trades and stats in your browser
 
 ### 🔄 Trading Features
 - Value Trading: Integrates with Rolimons value data
@@ -56,6 +57,9 @@ pip install -r requirements.txt
 ```bash
 python main.py
 ```
+
+### Web page
+Releases come with `tradebot-site` (`tradebot-site.exe` on Windows). Run it from the bot's folder and it opens a page for running the bot. From a clone, build it first: [site/README.md](site/README.md).
 
 ### Updating
 The main menu tells you when a new version is out, and how to get it. From a clone:
