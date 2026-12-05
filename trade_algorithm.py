@@ -16,6 +16,8 @@ from handler.trade_partners import our_profit
 # Their side's combinations are worked out once and reused when there are at
 # most this many (about 30 items, up to 4 per side); bigger ones are made as needed
 MAX_CACHED_COMBINATIONS = 300_000
+# [Items] Allow Slow Sellers: the RAP Algorithm a trade getting a slow seller must win
+SLOW_SELLER_ALGO_GAIN = 1
 
 
 # Every "Select Trade Using" value select_trade understands
@@ -217,6 +219,7 @@ REASON_NAMES = {
     "rap_gain": "RAP gain (below min)",
     "rap_gain_max": "RAP gain (above max)",
     "algo_gain": "RAP Algorithm gain (below min)",
+    "slow_seller_algo": "Slow seller without a RAP Algorithm win over your RAP items",
     "algo_gain_max": "RAP Algorithm gain (above max)",
     "min_value_of_trade": "Value sum of trade (below min)",
     "min_rap_of_trade": "RAP sum of trade (below min)",
@@ -954,6 +957,22 @@ class TradeMaker:
 
         self_item_totals = item_totals(self_inventory)
         their_item_totals = item_totals(their_inventory)
+        # [Items] Allow Slow Sellers: trades getting one of these must win
+        # RAP Algorithm (on top of the [Profit] checks)
+        slow_sellers = {key for key, item in their_inventory.items() if item.get("slow_seller")}
+
+        def rap_items_algo(side, inventory):
+            """
+            (RAP items in side, their RAP Algorithm total). Valued items are
+            left out, so they can't make or break a slow seller's Algorithm win.
+            """
+            count = total = 0
+            for key in side:
+                item = inventory[key]
+                if not item.get("value"):
+                    count += 1
+                    total += item.get("rap_algorithm") or 0
+            return count, total
 
         def get_total_values(items, totals):
             """
@@ -1217,6 +1236,11 @@ class TradeMaker:
             ) = get_total_values(self_side, self_item_totals)
 
             self_count = len(self_side)
+            # [Items] Allow Slow Sellers: a slow seller must win Algorithm
+            # against the RAP items we give (none given = no check)
+            self_rap_items, self_rap_items_algo = (
+                rap_items_algo(self_side, self_inventory) if slow_sellers else (0, 0)
+            )
             windows = self.gain_windows(
                 checks, self_value, self_rap, self_rap_algo, self_overall_value
             )
@@ -1302,6 +1326,16 @@ class TradeMaker:
                         their_overall_value,
                         checks=checks,
                     )
+                    if (
+                        not reason
+                        and slow_sellers
+                        and self_rap_items
+                        and not slow_sellers.isdisjoint(their_side)
+                        # Only the RAP items on each side (and Robux) count
+                        and rap_items_algo(their_side, their_inventory)[1]
+                        - self_rap_items_algo - send_robux < SLOW_SELLER_ALGO_GAIN
+                    ):
+                        reason = ["slow_seller_algo"]
                     tried += 1
                     if not reason:
                         if self.debug_print:

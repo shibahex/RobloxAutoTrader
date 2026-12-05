@@ -402,7 +402,7 @@ class RobloxAPI:
 
     def fetch_inventory(
         self, userid, max_owned=None, max_from_trader=None, max_worth=None, max_on_hold=None,
-        reuse=False,
+        reuse=False, counter=False,
     ):
         """
         Returns a dict of items from the user, will return False if there no scrapable items.
@@ -415,6 +415,8 @@ class RobloxAPI:
         on hold (just bought or traded for: [Trade Partners] Max Items On Hold).
         reuse: use pages any account loaded in the last INVENTORY_CACHE_MINUTES.
         Each account still filters them with its own settings and items.
+        counter: for a counter trade ([Items] Allow Slow Sellers = counters).
+        Counters skip Min Trader Items: they already traded us.
         """
         filters = self.config.filter_items
         if max_owned is None:
@@ -570,7 +572,7 @@ class RobloxAPI:
                             log(f"[INVENTORY] {itemId} is in your Never Receive list, skipping it")
 
         minimum_items = self.config.filter_users["Minimum_Total_Items"]
-        if not is_self:
+        if not is_self and not counter:
             if len(inventory.keys()) < minimum_items:
                 if self.config.debug["show_scanning_inventory"]:
                     log(f"[INVENTORY] {userid} doesn't have enough tradeable items", dontPrint=True)
@@ -580,7 +582,12 @@ class RobloxAPI:
         if inventory == {}:
             return False
 
-        return self.rolimon.add_data_to_inventory(inventory, is_self=is_self)
+        slow = filters.get("Allow_Slow_Sellers", "off")
+        return self.rolimon.add_data_to_inventory(
+            inventory,
+            is_self=is_self,
+            allow_slow=slow == "all" or slow == "counters" and counter,
+        )
 
     def _tradable_pages(self, userid, reuse=False):
         """
@@ -1298,6 +1305,7 @@ class RobloxAPI:
             trader_id,
             max_owned=self.config.inbounds["Max_Duplicates"],
             max_from_trader=self.config.inbounds["Max_Trader_Duplicates"],
+            counter=True,
         )
         if not trader_inventory:
             return "failed"

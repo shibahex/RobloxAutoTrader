@@ -13,6 +13,7 @@ Which items the bot is willing to trade for or trade away. These can rule items 
 | `Min Demand` | Valued items you'd receive need at least this Rolimons demand: `0` Terrible, `1` Low, `2` Normal, `3` High, `4` Amazing. Whole number. |
 | `Min Daily Sales` | RAP items you'd receive must sell at least this many times a day on average. `None` = no limit. |
 | `Max Days Between Sales` | RAP items you'd receive must sell at least every this many days on average. `None` = no limit. |
+| `Allow Slow Sellers` | Still take RAP items that fail the two limits above. When you give RAP items for one, the RAP items you get must win at least 1 RAP Algorithm over the RAP items you give: valued items on either side don't count (Robux you add does). `Min Algorithm Profit` still applies as usual. Giving only valued items = no extra check. `off` = never, `counters` = only in counter trades, `all` = in counters and trades the bot sends. Inbound accepts still use the limits. Default `off`. |
 | `Sales History Days` | How many days of sales history the RAP Algorithm, daily sales and days between sales use. Default `90`. Longer = old prices count too, so an item that used to sell higher gets a RAP Algorithm well above what it sells for now. Whole number. |
 
 - `Never Give` / `Never Receive` take item IDs separated by commas, e.g. `1029025, 1191135761`. `None` = empty. Bundles work the same way, just their ID.

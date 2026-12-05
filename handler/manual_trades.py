@@ -17,6 +17,12 @@ rules and the gains in JSON instead of config.cfg's. Sends nothing.
   {"account", "trader", "give": [item ids], "get": [item ids], "robux",
    "counter_of": inbound trade id or null}
   Prints "SENT_TRADE {"trade_id"}" or {"error"}.
+
+--trade-action JSON: accepts or declines incoming trades.
+  {"account", "action": "accept" or "decline", "trade_ids": [...],
+   "traders": {trade id: trader id}, "profits": {trade id: overall win}}
+  (traders/profits only matter for accepts: they go in the inbound stats)
+  Prints "TRADE_ACTION {"done": {trade id: status}, "failed": {trade id: why}}".
 """
 
 import json
@@ -41,7 +47,7 @@ GAIN_KEYS = (
 MAX_SECONDS = 30
 
 
-def load_account(account_id):
+def load_account(account_id, need_items=True):
     from roblox_api import RobloxAPI
 
     saved = JsonHandler("cookies.json").read_data().get("roblox_accounts", [])
@@ -49,7 +55,7 @@ def load_account(account_id):
     if entry is None:
         raise exceptions_types.TradebotError("That account isn't in cookies.json")
     account = RobloxAPI(cookie={".ROBLOSECURITY": entry["cookie"]}, auth_secret=entry.get("auth_secret"))
-    if not account.account_inventory:
+    if need_items and not account.account_inventory:
         raise exceptions_types.TradebotError(f"{account.username} has no items it can trade")
     return account
 
@@ -79,6 +85,7 @@ def options(request: dict) -> dict:
     else:
         their_inventory = account.fetch_inventory(
             trader, max_owned=inbounds["Max_Duplicates"], max_from_trader=inbounds["Max_Trader_Duplicates"],
+            counter=True,
         )
     if not their_inventory:
         return {"options": [], "none": "They have no items that pass your item rules."}
@@ -191,11 +198,47 @@ def send(request: dict) -> dict:
     return {"trade_id": trade_id}
 
 
+def trade_action(request: dict) -> dict:
+    action = request.get("action")
+    if action not in ("accept", "decline"):
+        raise exceptions_types.TradebotError("Unknown action")
+    account = load_account(request["account"], need_items=False)
+    traders, profits = request.get("traders") or {}, request.get("profits") or {}
+    done, failed = {}, {}
+    for trade_id in request.get("trade_ids") or []:
+        trade_id = str(int(trade_id))
+        try:
+            if action == "decline":
+                if account._decline_trade(trade_id):
+                    done[trade_id] = "Declined"
+                else:
+                    failed[trade_id] = "Roblox didn't decline it."
+                continue
+            if not account._accept_trade(trade_id):
+                failed[trade_id] = "Roblox refused it (the trade is gone, or an item moved)."
+                continue
+            # Roblox answering the accept doesn't mean the trade went through
+            status = account._accepted_status(trade_id) or "Unknown"
+            done[trade_id] = status
+            trader, profit = traders.get(trade_id), profits.get(trade_id)
+            if status == "Completed" and trader is not None and profit is not None:
+                account.inbound_accepts.record(trade_id, trader, profit)
+            log(f"[INBOUND] {account.username} accepted {trade_id} from the web page ({status})")
+        except exceptions_types.CookieInvalid:
+            raise
+        except exceptions_types.TradebotError as e:
+            failed[trade_id] = str(e)
+    if action == "decline" and done:
+        log(f"[INBOUND] {account.username} declined {len(done)} trade(s) from the web page")
+    return {"done": done, "failed": failed}
+
+
 def run(flag: str, argv: list[str]) -> int:
-    tag = {"--trade-options": "TRADE_OPTIONS", "--send-trade": "SENT_TRADE"}[flag]
+    tag = {"--trade-options": "TRADE_OPTIONS", "--send-trade": "SENT_TRADE", "--trade-action": "TRADE_ACTION"}[flag]
+    actions = {"--trade-options": options, "--send-trade": send, "--trade-action": trade_action}
     try:
         request = json.loads(argv[0])
-        result = options(request) if flag == "--trade-options" else send(request)
+        result = actions[flag](request)
     except (IndexError, ValueError, KeyError) as e:
         result = {"error": f"Bad request: {e}"}
     except exceptions_types.TradebotError as e:

@@ -153,6 +153,7 @@ def _layout():
             "Minimum Daily Sales of Item": "Min Daily Sales",
             "Maximum Average Gaps in Sales": "Max Days Between Sales",
             "Sales History Days": "Sales History Days",
+            "Allow Slow Selling Items": "Allow Slow Sellers",
         },
         ("Getting Owners of Items", "Finding Traders"): {
             "Minimum Value of Item": "Min Item Value",
@@ -361,6 +362,7 @@ class ConfigHandler:
         "Daily_Trade_Limit": 100,
         "Max_Trades_Per_Hour": None,
         "Reserved_Trades": 0,
+        "Limit_Retry_Minutes": (5, 30, 60, 120),
     }
     COMPARE_BY = ("accept_chance", "likely_profit", "profit")
 
@@ -456,6 +458,17 @@ class ConfigHandler:
                 settings["Compare_By"] = compare
             else:
                 invalid("Trade Partners", "Compare By", "must be " + ", ".join(self.COMPARE_BY))
+
+        retry = self.get_string("Trade Partners", "Limit Retry Minutes")
+        if retry and retry != "Not Set":
+            try:
+                minutes = tuple(float(m) for m in retry.replace(";", ",").split(",") if m.strip())
+            except ValueError:
+                minutes = ()
+            if minutes and all(m > 0 for m in minutes):
+                settings["Limit_Retry_Minutes"] = minutes
+            else:
+                invalid("Trade Partners", "Limit Retry Minutes", "must be minutes above 0, like 5, 30, 60, 120")
         return settings
 
     def load_trade_ads(self):
@@ -688,7 +701,25 @@ class ConfigHandler:
             # How many days of sales history RAP Algorithm, daily sales and
             # sales gaps use (older sales would drag them toward old prices)
             "Sales_History_Days": self.load_sales_history_days(),
+            # RAP items below the sales limits can still be received (off /
+            # counters / all), if the trade also wins RAP Algorithm
+            "Allow_Slow_Sellers": self.load_allow_slow_sellers(),
         }
+
+    SLOW_SELLER_MODES = ("off", "counters", "all")
+
+    def load_allow_slow_sellers(self):
+        mode = self.get_string("Filtering Items", "Allow Slow Selling Items")
+        if mode is None or mode == "Not Set":
+            return "off"
+        mode = mode.strip().lower()
+        mode = {"false": "off", "none": "off", "true": "all"}.get(mode, mode)
+        if mode not in self.SLOW_SELLER_MODES:
+            self.invalid_settings.append(
+                f"{self.shown('Filtering Items', 'Allow Slow Selling Items')} (must be off, counters or all)"
+            )
+            return "off"
+        return mode
 
     def load_sales_history_days(self):
         days = self.get_int_default("Filtering Items", "Sales History Days", 90)

@@ -251,7 +251,7 @@ class RolimonAPI:
         return random.choice(filtered_items)
         # print(filtered_items)
 
-    def add_data_to_inventory(self, inventory, is_self=False) -> dict:
+    def add_data_to_inventory(self, inventory, is_self=False, allow_slow=False) -> dict:
         """
         Returns inventory with rolimon data appended into it
         also scans for projecteds
@@ -420,13 +420,11 @@ class RolimonAPI:
                     and sale_gap is not None
                     and float(sale_gap) > max_sales_gap
                 )
-                if (
-                    is_projected
-                    or item_volume is None
-                    or value == 0
-                    and (too_few_sales or too_slow)
-                ):
+                slow_seller = value == 0 and (too_few_sales or too_slow)
+                if is_projected or item_volume is None or slow_seller and not allow_slow:
                     continue
+            else:
+                slow_seller = False
 
             filtered_inventory[item] = {
                 "item_id": asset_id,
@@ -439,6 +437,9 @@ class RolimonAPI:
                 # Only ours can be (theirs are skipped above), for
                 # [Projected] Prioritize Sending Projecteds
                 "projected": bool(is_projected),
+                # [Items] Allow Slow Sellers: a RAP item below the sales limits,
+                # only taken in trades that win RAP Algorithm
+                "slow_seller": slow_seller,
             }
 
         # apply more usefull info about the item

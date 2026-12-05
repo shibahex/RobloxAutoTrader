@@ -65,9 +65,9 @@ MASS_DONE_PAUSE_HOURS = 1
 TRADE_LIMIT = 100
 LIMIT_MARGIN_SECONDS = 60
 # When the send history can't say when the limit lifts (trades sent outside
-# the bot, or still refused once the window ended), try again after these,
-# longer each refusal in a row (the last repeats); a sent trade starts over.
-LIMIT_RETRY_HOURS = (5 / 60, 0.5, 1, 2)
+# the bot, or still refused once the window ended), it tries again after
+# [Trade Partners] Limit Retry Minutes, longer each refusal in a row (the
+# last repeats); a sent trade starts over.
 # [Trade Partners] Compare Traders: a waiting trade older than this is dropped
 COMPARE_MAX_SECONDS = 1800
 # A paused account checks again this often (the pause can be cleared by hand)
@@ -635,7 +635,7 @@ class Doggo:
         """
         Seconds to wait after Roblox refused a trade for the limit, and why:
         until the window ends when the history shows it's full, otherwise
-        the next of LIMIT_RETRY_HOURS.
+        the next of [Trade Partners] Limit Retry Minutes.
         """
         window = self.limit_window(account)
         if window and window[1] >= TRADE_LIMIT:
@@ -645,9 +645,10 @@ class Doggo:
             return max(seconds, LIMIT_MARGIN_SECONDS), f"{count} trades since {clock(datetime.fromtimestamp(start))}"
         refusals = getattr(account, "limit_refusals", 0)
         account.limit_refusals = refusals + 1
-        hours = LIMIT_RETRY_HOURS[min(refusals, len(LIMIT_RETRY_HOURS) - 1)]
+        steps = partner_settings(account).get("Limit_Retry_Minutes") or (5, 30, 60, 120)
+        minutes = steps[min(refusals, len(steps) - 1)]
         sent = f"{window[1]} trades since {clock(datetime.fromtimestamp(window[0]))}" if window else "no trades in its window"
-        return hours * 3600, f"{sent}, so not sure when it lifts"
+        return minutes * 60, f"{sent}, so not sure when it lifts"
 
     def counter_trade_thread(self, roblox_accounts):
         """Checks every account's inbound trades every Check Inbounds Every Minutes."""
@@ -1579,7 +1580,7 @@ if __name__ == "__main__":
         from handler import handle_login
 
         sys.exit(handle_login.run())
-    for flag in ("--trade-options", "--send-trade"):
+    for flag in ("--trade-options", "--send-trade", "--trade-action"):
         if flag in sys.argv:
             from handler import manual_trades
 

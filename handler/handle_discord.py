@@ -125,9 +125,8 @@ class DiscordHandler:
 
         try:
             thumbnail = requests.get(
-                f"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={
-                    user_id
-                }&size=48x48&format=Png&isCircular=false",
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot"
+                f"?userIds={user_id}&size=48x48&format=Png&isCircular=false",
                 timeout=10,
             ).json()["data"][0]["imageUrl"]
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):

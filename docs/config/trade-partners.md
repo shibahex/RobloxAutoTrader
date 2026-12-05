@@ -90,6 +90,7 @@ These starting numbers are a guess; results replace them. `0` = off (only trader
 |---|---|
 | `Daily Trade Limit` | Roblox's limit: trades an account can send in 24 hours. |
 | `Max Trades Per Hour` | At most this many an hour. The account is paused until the next one is allowed. `None` = no limit. |
+| `Limit Retry Minutes` | When Roblox refuses a trade for the daily limit and the bot can't tell when it lifts (trades sent outside the bot), it checks again after these minutes, the next one each refusal in a row (the last repeats). A sent trade starts over. Default `5, 30, 60, 120`. Also editable on the dashboard's Trade limits page. |
 | `Reserved Trades` | Keep this many of the day's trades for [Mass Sender](mass-sender.md) trades. |
 
 Counters you send count toward the daily limit too.
