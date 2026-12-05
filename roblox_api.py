@@ -1,5 +1,5 @@
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import time
 import threading
@@ -79,6 +79,8 @@ MASS_OWNERS_FILE = "mass_sender_owners.json"
 # Other players' tradable items are reused by every account for this long, so
 # the trader scan doesn't load the same inventory once per account
 INVENTORY_CACHE_MINUTES = 30
+# got_limited_recently reads at most this many inventory pages per item type
+RECENT_CHECK_PAGES = 5
 
 # Roblox trade error codes
 TRADE_CODE_ITEMS_UNAVAILABLE = 12
@@ -394,6 +396,9 @@ class RobloxAPI:
     # _tradable_pages): user id -> {"at", "pages", "cursor"}
     _inventory_pages: dict = {}
     _inventory_lock = threading.Lock()
+    # user id -> how many of their items were on hold (just bought or traded
+    # for) when their inventory was last loaded, shared by every account
+    _held_items: dict = {}
 
     def fetch_inventory(
         self, userid, max_owned=None, max_from_trader=None, max_worth=None, max_on_hold=None,
@@ -429,6 +434,7 @@ class RobloxAPI:
         trader_duplicates = {}
         worth = 0
         on_hold = 0
+        self._held_items.pop(str(userid), None)
 
         is_self = False
 
@@ -483,6 +489,7 @@ class RobloxAPI:
 
                 if instance.get("isOnHold"):
                     on_hold += 1
+                    self._held_items[str(userid)] = on_hold
                     if max_on_hold is not None and on_hold > max_on_hold:
                         if self.config.debug["show_scanning_users"]:
                             log(f"[OWNERS] {userid} has over {max_on_hold:g} items on hold, skipping (Max Items On Hold)", dontPrint=True)
@@ -2540,6 +2547,56 @@ class RobloxAPI:
 
     # bundle id -> its collectible item id (they don't change)
     _bundle_collectible_ids: dict = {}
+
+    def got_limited_recently(self, userid, inventory, days) -> bool | None:
+        """
+        Whether the trader got one of their limiteds in the last `days` days,
+        going by when Roblox last changed each copy. For bundle resellers: a
+        resale listing has no date and can be years old, so their other items
+        are checked instead of the bundle. An item on hold (just bought or
+        traded for) counts without a request.
+        inventory: their items from fetch_inventory (instance id -> item).
+        Returns None if Roblox wouldn't show their inventory.
+        """
+        if self._held_items.get(str(userid)):
+            return True
+        # Item type -> their copies of that type still to find. Bundles have
+        # no dates, so they don't count
+        missing = {}
+        for instance_id, item in inventory.items():
+            kind = str((self.rolimon.item_data.get(item["item_id"]) or {}).get("asset_type") or "")
+            if str(item["item_id"]).startswith("1:") and kind.startswith("asset:"):
+                missing.setdefault(kind.split(":", 1)[1], set()).add(str(instance_id))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        for asset_type, copies in missing.items():
+            cursor = ""
+            # Newest copies first, so a copy traded recently can be on any
+            # page: read until every one of theirs was seen
+            for _ in range(RECENT_CHECK_PAGES):
+                try:
+                    page = read_json(
+                        self.request_handler.requestAPI(
+                            f"https://inventory.roblox.com/v2/users/{userid}/inventory/"
+                            f"{asset_type}?limit=100&sortOrder=Desc&cursor={cursor}"
+                        )
+                    )
+                except CookieInvalid:
+                    raise
+                except TradebotError as e:
+                    log(f"[OWNERS] Couldn't read {userid}'s item dates: {e}", dontPrint=True)
+                    return None
+                for row in page.get("data") or []:
+                    instance_id = row.get("collectibleItemInstanceId")
+                    if not instance_id or not row.get("updated"):
+                        continue  # not a limited
+                    copies.discard(str(instance_id))
+                    updated = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+                    if updated > cutoff:
+                        return True
+                cursor = page.get("nextPageCursor")
+                if not copies or not cursor:
+                    break
+        return False
 
     def bundle_collectible_id(self, bundle_id) -> str | None:
         """The bundle's collectibleItemId (for its resellers), or None."""

@@ -365,6 +365,26 @@ class Doggo:
         # was screened for this account, so don't queue it for the next round
         if stop_event.is_set():
             return None
+        # A bundle reseller: the listing has no date and can be years old,
+        # so they need one of their other limiteds from the last Recent
+        # Owner Days. Checked late: it costs Roblox requests
+        if str(source).startswith("owners:2:"):
+            days = roblox_account.config.scan_items.get("Recent_Owner_Days") or 7
+            try:
+                recent = roblox_account.got_limited_recently(owner, inventory, days)
+            except exceptions_types.CookieInvalid as e:
+                self.disable_account(roblox_account, e)
+                return None
+            if not recent:
+                log(
+                    f"[OWNERS] Skipping {owner}: bundle reseller who got none of their "
+                    f"limiteds in the last {days:g} days (Recent Owner Days)"
+                    if recent is False
+                    else f"[OWNERS] Skipping {owner}: couldn't read when they got their items",
+                    dontPrint=True,
+                )
+                self.screen_out(owner)
+                return False
         # Looked up last, so only traders who passed everything else
         # cost a Rolimons request
         profile = None
