@@ -2104,12 +2104,12 @@ class RobloxAPI:
         ]
         check_valued = self.config.projected_detection.get("Check_Valued_Items", False)
         min_price_difference = self.config.projected_detection.get("MinPriceDifference")
-        valued_rap_spike = self.config.projected_detection.get("ValuedRAPSpike")
+        rap_spike = self.config.projected_detection.get("RAPSpike")
         projected_data = self.rolimon.projected_json.read_cached()
         projected = []
         for item_id in map(str, item_ids):
             item = self.rolimon.item_data.get(item_id) or {}
-            if rolimons_api.rap_spiked(item, projected_data.get(item_id), valued_rap_spike):
+            if rolimons_api.rap_spiked(item, projected_data.get(item_id), rap_spike):
                 projected.append(item_id)
                 continue
             if not check_valued and item.get("rolimons_value", item.get("value")):
@@ -2530,7 +2530,7 @@ class RobloxAPI:
                     "timestamp": result_timestamp,
                     "last_price": self.rolimon.item_data[item_id]["best_price"],
                     "average_gap": average_gap,
-                    # For [Projected] Valued RAP Spike, against today's RAP
+                    # For [Projected] RAP Spike, against today's RAP
                     "typical_price": typical,
                     # Trade responses don't include it; the outbound checker
                     # needs it to re-scan items it's about to receive

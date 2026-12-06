@@ -61,6 +61,7 @@ INBOUND_GAINS = {
     ("Inbound Settings", "Maximum Overall Value Gain"): "Maximum_Overall_Gain",
     ("Inbound Settings", "Minimum Rap Algorithm Gain"): "Minimum_Algo_Gain",
     ("Inbound Settings", "Maximum Rap Algorithm Gain"): "Maximum_Algo_Gain",
+    ("Inbound Settings", "RAP Only Min Algorithm Profit"): "RAP_Only_Min_Algo_Gain",
 }
 
 # [Inbound Settings] item counts -> the [Trading Settings] key they replace for counters
@@ -180,6 +181,7 @@ def _layout():
             "Prioritize Sending Projecteds": "Prioritize Sending Projecteds",
             "MinPriceDifference": "Min Price Difference",
             "Valued RAP Spike": "Valued RAP Spike",
+            "RAP Spike": "RAP Spike",
         },
         ("Inbound Settings", "Inbounds"): {
             **gains,
@@ -195,6 +197,7 @@ def _layout():
             "Max Robux To Pay": "Max Robux To Pay",
             "Lower Profit If No Counter": "Lower Profit If No Counter",
             "Lowest Profit Percent": "Lowest Profit Percent",
+            "RAP Only Min Algorithm Profit": "RAP Only Min Algorithm Profit",
             "Maximum Amount of Duplicate Items": "Max Duplicates Owned",
             "Maximum Amount of Trader Duplicate Items": "Max Duplicates From Trader",
             "Max Counters Per Trader": "Max Counters Per Trader",
@@ -1004,9 +1007,15 @@ class ConfigHandler:
             "MinPriceDifference": self.get_float(
                 "Projected Detection", "MinPriceDifference"
             ),
-            # Valued items whose RAP is this far above their typical price
-            # are projected, even with Check Valued Items off. None or missing = off
-            "ValuedRAPSpike": self.get_float("Projected Detection", "Valued RAP Spike"),
+            # Items (valued or not) whose RAP is this far above their typical
+            # price are projected, even with Check Valued Items off. None or
+            # missing = off. Valued RAP Spike is its old, valued-only name
+            "RAPSpike": self.get_float(
+                "Projected Detection",
+                "RAP Spike"
+                if self.config.has_option("Projected Detection", "RAP Spike")
+                else "Valued RAP Spike",
+            ),
             # Valued items are priced by Rolimons, not sales: off (and missing)
             # = they're never treated as projected
             "Check_Valued_Items": self.get_boolean(

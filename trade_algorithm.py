@@ -221,6 +221,7 @@ REASON_NAMES = {
     "algo_gain": "RAP Algorithm gain (below min)",
     "slow_seller_algo": "Slow seller without a RAP Algorithm win over your RAP items",
     "algo_gain_max": "RAP Algorithm gain (above max)",
+    "rap_only_algo_gain": "RAP Algorithm gain on an all-RAP trade (below RAP Only Min Algorithm Profit)",
     "min_value_of_trade": "Value sum of trade (below min)",
     "min_rap_of_trade": "RAP sum of trade (below min)",
     "overall_close_percentage": "Overall Value score % (below min)",
@@ -709,6 +710,12 @@ class TradeMaker:
         self.max_value_gain = trading["Maximum_Value_Gain"]
         # True: a trade with no valued items on either side skips Value Gain
         self.skip_value_without_valued = bool(trading.get("Skip_Value_Gain_Without_Valued"))
+        # [Inbounds] RAP Only Min Algorithm Profit: trades with no valued item
+        # on either side must also win this much RAP Algorithm
+        rap_only_algo = trading.get("RAP_Only_Min_Algo_Gain")
+        self.rap_only_algo_bounds = (
+            gain_bounds(rap_only_algo, None) if rap_only_algo is not None else None
+        )
 
         self.min_rap_score_percentage = trading["MinRAPScorePercentage"]
         self.max_rap_score_percentage = trading["MaxRAPScorePercentage"]
@@ -1651,6 +1658,14 @@ class TradeMaker:
             miss = gain_miss(their_rap_algo - self_rap_algo, self_rap_algo, algo_b)
             if miss:
                 failures.append("algo_gain" if miss == BELOW_MIN else "algo_gain_max")
+                if first_only:
+                    return failures
+        rap_only_b = getattr(self, "rap_only_algo_bounds", None)
+        if rap_only_b and not self_value and not their_value:
+            # Only RAP items: RAP can be pushed up, the sales the algorithm
+            # reads can't
+            if gain_miss(their_rap_algo - self_rap_algo, self_rap_algo, rap_only_b):
+                failures.append("rap_only_algo_gain")
                 if first_only:
                     return failures
         if value_b and not (

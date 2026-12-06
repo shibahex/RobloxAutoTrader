@@ -107,7 +107,7 @@ def inventory_with_reasons(account, user_id, kept_ids) -> tuple[list, list]:
                 return "Projected: its RAP was pushed up, so the bot won't take it"
             if not valued and price_far_from_rap(data, config.projected_detection.get("MinPriceDifference")):
                 return "Projected: its price is far from its RAP"
-            if rap_spiked(data, entry, config.projected_detection.get("ValuedRAPSpike")):
+            if rap_spiked(data, entry, config.projected_detection.get("RAPSpike")):
                 return "Projected: its RAP is far above what it usually sells for"
             if entry.get("volume") is None:
                 return "No sales data yet (the bot checks sales before taking RAP items)"

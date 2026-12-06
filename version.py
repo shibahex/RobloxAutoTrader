@@ -1,7 +1,8 @@
 """
 The bot's version. Changing VERSION or STAGE here and pushing (or merging)
 to main makes GitHub Actions build the Windows .exe and Linux binary and
-publish them as a release.
+publish them as a release. A change here that keeps the same version
+rebuilds that release and replaces its files.
 """
 
 import importlib.util

@@ -8,6 +8,7 @@ What to do with trades people send you. Checked every `Check Every Minutes`.
 |---|---|
 | `Accept Good Trades` | Accepts trades that pass your config. Off by default. |
 | `Min/Max ... Profit` | RAP, Value, Overall and Algorithm profit for inbounds, used to accept and to counter. They replace the `[Profit]` ones (and account configs') for inbounds. A missing line uses the `[Profit]` one. Accepting ignores the maximums. |
+| `RAP Only Min Algorithm Profit` | Trades with no valued item on either side must also win at least this much RAP Algorithm, on top of the profits above (accepting and countering). RAP can be pushed up; the sales the algorithm reads can't. `1` = any algorithm win, between -1 and 1 = a share of your side, `None` or missing = off. |
 | `Max Duplicates Owned` | Extra copies of an item you're allowed to own, for trades people send you (accepting and countering). Replaces the [Items] one for inbounds. 2 = you can own up to 3. Default 2. |
 | `Max Duplicates From Trader` | Extra copies of the same item you'll take from the person who sent the trade. 2 = up to 3 of one item. Default 2. |
 | `Min Items Yours` / `Max Items Yours` / `Min Items Theirs` / `Max Items Theirs` | How many items each side of a counter can have, replacing the [`[Trade Rules]`](trading-settings.md) ones. Accepting isn't affected. Delete a line to use the `[Trade Rules]` one. |
